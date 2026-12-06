@@ -374,6 +374,19 @@ const rateAt = (map: MapPoint[], time: number) => {
 };
 type Kind = CoverTransition["kind"];
 const KIND: Record<Kind, string> = { blend: "Blend", drop: "Drop", fade: "Fade", cut: "Cut", mashup: "Mashup" };
+/** The DJ's moves out of a track before a drop (see Move in plan.ts): what the old track does, and the mark on the waveform */
+const MOVE_SAYS: Record<string, string> = {
+  brake: "the old one brakes to a stop",
+  sweep: "the old one is swept away",
+  muffle: "the old one is muffled away",
+  roll: "the old one's last beat, over and over",
+  gate: "the old one is chopped in time",
+  echo: "the old one is cut, and echoes on",
+  spin: "the old one is spun back",
+  wash: "the old one goes into a reverb",
+  stutter: "the new one taps its way in",
+};
+const MOVE_MARK: Record<string, string> = { brake: "Brake", sweep: "Sweep", muffle: "Muffle", roll: "Roll", gate: "Gate", echo: "Echo out", spin: "Spinback", wash: "Reverb", stutter: "Stutter" };
 const NEXT: Record<Kind, string> = { blend: "Blending in", drop: "Dropping in", fade: "Fading in", cut: "Cutting to", mashup: "Mashing up with" };
 type Live = CoverTransition & { p: number };
 /**
@@ -429,7 +442,7 @@ const heardOf = (tr: Live, side: "a" | "b", half: Half, t: number, arr?: MashArr
   }
   if (tr.kind === "drop" || tr.kind === "cut") {
     const at = tr.swap;
-    return side === "a" ? 1 - ramp(at - (d?.move === "brake" ? 2 * beat : 0.05), at) : ramp(at - 0.05, at);
+    return side === "a" ? 1 - ramp(at - (d?.move === "brake" || d?.move === "spin" || d?.move === "muffle" || d?.move === "wash" ? 2 * beat : 0.05), at) : ramp(at - 0.05, at);
   }
   if (tr.kind === "fade") return side === "a" ? 1 - ramp(tr.start, tr.end) : ramp(tr.start, tr.end);
   // a blend
@@ -438,7 +451,7 @@ const heardOf = (tr: Live, side: "a" | "b", half: Half, t: number, arr?: MashArr
   const outEnd = d?.outEnd ?? tr.end;
   if (side === "a") {
     if (half === "low") return 1 - ramp(bassAt, bassAt + beat);
-    const thin = d?.style === "filter" && t >= tr.start ? 0.55 : 1;
+    const thin = (d?.style === "filter" || d?.style === "muffle") && t >= tr.start ? 0.55 : 1;
     return thin * (1 - ramp(outFrom, outEnd));
   }
   if (half === "low") return 0.12 + 0.88 * ramp(bassAt, bassAt + beat);
@@ -1227,7 +1240,13 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
       const beats = d?.beats ?? Math.round((tr.end - tr.start) / (tr.beat ?? 0.5));
       const swapBar = d?.bassAt && tr.beat ? Math.round((d.bassAt - tr.start) / tr.beat / 4) + 1 : undefined;
       // (the bar the bass changes hands on is found when the mix is scheduled: a planned one doesn't name it yet)
-      cards.push({ big: [`${Math.round(beats / 4)}-bar blend`], small: `${d?.style === "filter" ? "filtered, " : ""}${swapBar ? `bass swap on bar ${swapBar}` : tr.seq ? "bass swap in the middle" : "with a bass swap"}` });
+      const cut = d?.style === "echo" || d?.style === "roll";
+      cards.push({
+        big: [`${Math.round(beats / 4)}-bar blend`],
+        small: cut
+          ? `the old one ${d?.style === "roll" ? "rolls out" : "echoes out"} ${swapBar ? `on bar ${swapBar}` : "as the new one lands"}`
+          : `${d?.style === "filter" ? "filtered, " : d?.style === "muffle" ? "muffled in and out, " : ""}${swapBar ? `bass swap on bar ${swapBar}` : tr.seq ? "bass swap in the middle" : "with a bass swap"}`,
+      });
     } else if (tr.kind === "mashup") {
       const way = d?.way ?? "voice";
       cards.push({
@@ -1239,7 +1258,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
               ? `${poss(sc.b.track.title)} build on top of ${sc.a.track.title}, then it lands`
               : `${poss(sc.b.track.title)} voice over ${poss(sc.a.track.title)} band`,
       });
-    } else cards.push({ big: [KIND[tr.kind]], small: tr.kind === "drop" ? (d?.move === "brake" ? "the old one brakes to a stop" : d?.move === "sweep" ? "the old one is swept away" : "the new one lands on the one") : tr.kind === "cut" ? "straight over, on the beat" : "one fades into the other" });
+    } else cards.push({ big: [KIND[tr.kind]], small: tr.kind === "drop" ? ((d?.move && MOVE_SAYS[d.move]) ?? "the new one lands on the one") : tr.kind === "cut" ? "straight over, on the beat" : d?.style === "wash" ? "the old one fades into a reverb" : d?.style === "muffle" ? "the old one closes down as it fades" : "one fades into the other" });
     if (d?.nudgeMs !== undefined && tr.kind === "blend") cards.push({ big: ["Drums lined up"], small: `moved ${d.nudgeMs} ms${d.beatShift ? `, ${d.beatShift} beat${d.beatShift > 1 ? "s" : ""} on` : ""}` });
     match.replaceChildren(
       ...cards.map((c, i) => {
@@ -1851,12 +1870,14 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
         marks.push({ at: tr!.start, label: d?.way === "carry" ? "Voice over the other band" : d?.way === "layer" ? "Build on top" : "Voice over the band", strong: true });
         if (tr!.mid) marks.push({ at: tr!.mid, label: "Lands" });
       } else if (tr!.kind === "blend") {
-        marks.push({ at: tr!.start, label: d?.style === "filter" ? "Mix in · filtered" : "Mix in" });
+        const cut = d?.style === "echo" || d?.style === "roll";
+        marks.push({ at: tr!.start, label: d?.style === "filter" ? "Mix in · filtered" : d?.style === "muffle" ? "Mix in · muffled" : "Mix in" });
+        if (cut) marks.push({ at: d?.outEnd ?? tr!.swap, label: d?.style === "roll" ? "Roll · lands" : "Echo out · lands", strong: true });
         // (a track that comes in without a bass, a long intro, takes it over only as the other one leaves: that is no
         // swap to mark, and its mark sat on top of "Out")
         const bassAt = d?.bassAt ?? tr!.swap;
-        if (bassAt < (d?.outEnd ?? tr!.end) - 2 * (tr!.beat ?? 0.5)) marks.push({ at: bassAt, label: d?.bassAt !== undefined || tr!.seq ? "Bass swap" : "Bass swap, about here", strong: true });
-      } else marks.push({ at: tr!.swap, label: tr!.kind === "drop" ? (d?.move === "brake" ? "Brake · drop" : d?.move === "sweep" ? "Sweep · drop" : "Drop") : tr!.kind === "cut" ? "Cut" : "Handover", strong: true });
+        if (!cut && bassAt < (d?.outEnd ?? tr!.end) - 2 * (tr!.beat ?? 0.5)) marks.push({ at: bassAt, label: d?.bassAt !== undefined || tr!.seq ? "Bass swap" : "Bass swap, about here", strong: true });
+      } else marks.push({ at: tr!.swap, label: tr!.kind === "drop" ? (d?.move && MOVE_MARK[d.move] ? `${MOVE_MARK[d.move]} · drop` : "Drop") : tr!.kind === "cut" ? "Cut" : "Handover", strong: true });
       if (d?.glideAt !== undefined && d.glide && d.speed && Math.abs(d.speed - 1) > 0.001) marks.push({ at: d.glideAt + d.glide, label: `Back to ${bpmB.toFixed(0)} BPM` });
       // (a mashup ends on the other song on its own: said above)
       if (!(mashing && arr)) marks.push({ at: d?.outEnd ?? tr!.end, label: "Out" });

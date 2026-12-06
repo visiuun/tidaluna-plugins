@@ -3,7 +3,7 @@
 // transition and talk break, and follows what you do with TIDAL's own controls.
 import type { Analysis } from "./audio/analysis";
 import { closeAnyMixer, Mixer, type Clip, type Deck, type Loaded, type MashFit, type MashSide } from "./audio/mixer";
-import { planNow, planTransition, type MashWay, type Mixing, type Move, type Plan } from "./audio/plan";
+import { planNow, planTransition, type MashWay, type Mixing, type Move, type Plan, type Recent, type Style } from "./audio/plan";
 import { prepareSeparator, separate, separatorProgress, STEM_MARGIN, STEM_PIECE } from "./audio/stems";
 import {
   anchorFromSegment,
@@ -132,7 +132,8 @@ export type TransitionDetail = {
   /** A blend: how many beats, when the bass changes hands, and how the two cross */
   beats?: number;
   bassAt?: number;
-  style?: "swap" | "filter";
+  /** ...or, for a fade, how the outgoing track leaves (see Style in plan.ts) */
+  style?: Style;
   /** When the incoming track is all the way up, when the outgoing one starts to leave, and when it is gone */
   inUntil?: number;
   outFrom?: number;
@@ -159,8 +160,12 @@ export type TransitionDetail = {
 export const lookingForMusic = (busy: string | undefined) =>
   !!busy && /^(Picking music|Switching it up|Finding that|Looking for a song|Trying it with|Asking TIDAL's AI|TIDAL's AI is|Reading what it picked|Choosing where to start)/.test(busy);
 let transitionSeq = 0;
-/** How the outgoing track left at the last drop, so the next one leaves another way */
-let lastMove: Move | undefined;
+/** The tools the last transitions used, newest first, so the next ones take others (see plan.ts) */
+const recent: Required<Recent> = { moves: [], blends: [], fades: [] };
+const used = <T>(list: T[], tool: T) => {
+  list.unshift(tool);
+  list.length = Math.min(list.length, 4);
+};
 let status: Status = { phase: "off", talking: false };
 const listeners = new Set<(s: Status) => void>();
 export const getStatus = () => status;
@@ -222,7 +227,7 @@ type Carry = {
   mashUntil: number;
 };
 /** What the mixer says of a transition it has scheduled (see Mixer.transition) */
-type Scheduled = { swap: number; end: number; bStart: number; bassBeat?: number; first?: number; mid?: number; nudgeMs?: number; beatShift?: number; move?: Move };
+type Scheduled = { swap: number; end: number; bStart: number; bassBeat?: number; first?: number; mid?: number; nudgeMs?: number; beatShift?: number; move?: Move; style?: Style };
 type Prep = { forId: string; fromId: string; plan?: Plan; stretchKey?: string; working?: boolean; /** The DJ introduces the incoming set over this transition */ voice?: boolean; /** A mashup: what it was matched on */ mash?: TransitionDetail["mash"] };
 
 const TICK_MS = 200;
@@ -1224,7 +1229,7 @@ class Session {
     const keys = { keyA: keyOf(cur.item.track), keyB: keyOf(next.track) };
     const immediate = this.immediate;
     // (Right away still means on the beat: a few seconds ahead, so the tempo shift can be worked out first)
-    const make = (mixing: Mixing, at: number) => (immediate ? planNow(a, b, { mixing, from: at + 2.5, avoid: lastMove, ...keys }) : planTransition(a, b, { mixing, earliest: at + 1, avoid: lastMove, ...keys }));
+    const make = (mixing: Mixing, at: number) => (immediate ? planNow(a, b, { mixing, from: at + 2.5, recent, ...keys }) : planTransition(a, b, { mixing, earliest: at + 1, recent, ...keys }));
     const plan = make(settings.mixing, pos);
     prep.plan = plan;
     log(`Transition ${cur.item.track.title} → ${next.track.title}: ${plan.kind} at ${plan.aStart.toFixed(1)}s (${plan.note})${prep.voice ? ", with the DJ over it" : ""}`);
@@ -1285,9 +1290,14 @@ class Session {
         setStatus({ segment: next.segment.title, busy: undefined, note: undefined });
         log(`Mashup scheduled: it starts ${((sched.first ?? t0) - now).toFixed(1)}s from now (${plan.note}${sched.levels ? `; the voice at ${(20 * Math.log10(sched.levels.voice)).toFixed(1)} dBFS over a band at ${(20 * Math.log10(sched.levels.band)).toFixed(1)}, ${(sched.lift ?? 1) >= 1 ? "brought up" : "brought down"} by ${Math.abs(20 * Math.log10(sched.lift || 1)).toFixed(1)} dB` : ""})`);
       }
-      if (plan.kind === "drop") lastMove = sched.move ?? plan.move;
+      const move = sched.move ?? plan.move;
+      const style = sched.style ?? plan.style;
+      if (plan.kind === "drop" && move) used(recent.moves, move);
+      if (plan.kind === "blend" && style) used(recent.blends, style);
+      if (plan.kind === "fade" && plan.duration > 2) used(recent.fades, style ?? "plain");
       this.announce(cur, next, plan, t0, sched, prep.mash);
-      if (plan.kind === "blend") log(`Blend scheduled: drums lined up by moving the incoming track ${sched.nudgeMs ?? 0} ms${sched.beatShift ? `, and ${sched.beatShift} beat(s) later so the patterns match` : ""}; bass hands over on beat ${sched.bassBeat ?? "?"}`);
+      if (plan.kind === "blend") log(`Blend scheduled: drums lined up by moving the incoming track ${sched.nudgeMs ?? 0} ms${sched.beatShift ? `, and ${sched.beatShift} beat(s) later so the patterns match` : ""}; ${style === "echo" || style === "roll" ? `the old track ${style === "roll" ? "rolls into" : "is cut with an echo on"}` : "bass hands over on"} beat ${sched.bassBeat ?? "?"}`);
+      if (plan.kind === "drop" && move !== plan.move) log(`The old track leaves another way than planned: ${move} (it is not on its own untouched sound)`);
       // (The mixer has to have it worked out before it starts: if it ever hasn't, that should be known)
       const ahead = t0 - this.mixer.now;
       if (ahead < 0.3) warn(`The transition was scheduled late: ${ahead.toFixed(1)}s before its start`);
@@ -1335,6 +1345,9 @@ class Session {
     let end = t0 + plan.duration;
     let songs: CoverTransition["songs"];
     let mid: number | undefined;
+    const style = sched.style ?? plan.style;
+    /** A blend whose outgoing track is cut on a line (see Style): when */
+    const cutOn = plan.kind === "blend" && (style === "echo" || style === "roll") ? sched.swap : undefined;
     if (plan.kind === "mashup") {
       // From where the other song's voice comes in to where that song is on its own
       start = sched.first ?? t0;
@@ -1346,6 +1359,11 @@ class Session {
     } else if (plan.kind === "blend") {
       // The bass handover is the moment, unless the incoming track never brings a bass in during the blend
       if (beat && sched.bassBeat !== undefined && sched.bassBeat < (plan.beats ?? 0) - 1) swap = t0 + sched.bassBeat * beat;
+      // (the old track cut on a line: that line is the moment, and the cover lands on the new one as with a drop)
+      if (cutOn !== undefined) {
+        swap = cutOn;
+        end = cutOn + 1.6;
+      }
     } else if (plan.kind === "drop") {
       // The cover builds up while the outgoing track leaves (at least three beats of it), and lands with the new one
       swap = sched.bStart;
@@ -1366,10 +1384,10 @@ class Session {
       glideAt: plan.speed && plan.speed !== 1 ? t0 + plan.duration : undefined,
       beats: plan.beats,
       bassAt: plan.kind === "blend" && beat && sched.bassBeat !== undefined ? t0 + sched.bassBeat * beat : undefined,
-      style: plan.style,
-      inUntil: t0 + plan.bAt + (plan.fadeIn ?? 0),
-      outFrom: t0 + (plan.fadeOutFrom ?? 0),
-      outEnd: t0 + plan.duration,
+      style,
+      inUntil: cutOn ?? t0 + plan.bAt + (plan.fadeIn ?? 0),
+      outFrom: cutOn !== undefined ? cutOn - (style === "roll" && beat ? 4 * beat : 0.05) : t0 + (plan.fadeOutFrom ?? 0),
+      outEnd: cutOn ?? t0 + plan.duration,
       nudgeMs: sched.nudgeMs,
       beatShift: sched.beatShift,
       move: plan.kind === "drop" ? (sched.move ?? plan.move) : undefined,

@@ -3,9 +3,30 @@
 import type { Analysis, Grid } from "./analysis";
 
 export type PlanKind = "blend" | "drop" | "fade" | "cut" | "mashup";
-/** How the outgoing track leaves before a drop: filtered up and away, or braked like a record */
 export type MashWay = "voice" | "carry" | "layer";
-export type Move = "sweep" | "brake";
+/**
+ * The DJ's tools. How the outgoing track leaves before a drop (what each sounds like: see the drop in mixer.page.js):
+ *   sweep: filtered up and away            muffle: filtered down, as if a door closed on it
+ *   brake: slowed to a stop like a record  spin: spun backwards
+ *   roll: its last beat repeated, in halves, then quarters, then eighths
+ *   gate: chopped on and off in time       echo: cut on the line, its last beat ringing on over the new track
+ *   wash: into a reverb that rings on      stutter: echoed out a beat early, and the new track's first hit taps its way in
+ */
+export type Move = "sweep" | "brake" | "muffle" | "roll" | "echo" | "spin" | "wash" | "gate" | "stutter";
+export const MOVES: Move[] = ["sweep", "brake", "muffle", "roll", "echo", "spin", "wash", "gate", "stutter"];
+/**
+ * How the two tracks of a blend cross. swap: the bass changes hands in the middle. filter: also thins the outgoing
+ * track from below afterwards (two dense songs). muffle: the incoming track comes in muffled and opens up, and the
+ * outgoing one closes down the same way after the bass has changed hands. echo: the outgoing track is cut on the
+ * line where the incoming one's main section arrives, its last beat ringing on. roll: the same, after a bar of its
+ * last beat repeated faster and faster.
+ * And how a fade's outgoing track leaves: as it is (plain), into a reverb (wash), or closing down (muffle)
+ */
+export type Style = "swap" | "filter" | "muffle" | "echo" | "roll" | "wash" | "plain";
+/** What the last transitions used, newest first: the next one of a kind takes another tool where the two tracks allow it */
+export type Recent = { moves?: Move[]; blends?: Style[]; fades?: Style[] };
+/** A tool asked for by name: taken where the two tracks allow it, whatever was used last */
+export type Want = { move?: Move; style?: Style };
 export type Plan = {
   kind: PlanKind;
   /** Position in the outgoing track (s) where the transition starts */
@@ -24,12 +45,14 @@ export type Plan = {
   speed?: number; // incoming track's tempo change during the overlap (input seconds per output second)
   glide?: number; // seconds over which the incoming track returns to its own tempo
   bassSwap?: number; // seconds after the start when the bass changes hands
-  /** swap: bass handover in the middle. filter: also thins the outgoing track from the start (two dense songs) */
-  style?: "swap" | "filter";
+  /** How the two cross (a blend) or how the outgoing one leaves (a fade): see Style */
+  style?: Style;
   fadeIn?: number; // seconds over which the incoming track comes up
   fadeOutFrom?: number; // seconds after the start when the outgoing track starts to leave
   // Drops
   move?: Move;
+  /** The incoming track's own beat (s), for a move made of its beats (stutter) */
+  periodB?: number;
   // Mashups (see mixer.page.js). The two tracks meet `pre` seconds after the start; for `bars1` bars (the
   // build) one is heard over the other, and on the line that ends on the incoming one lands, whole. The
   // outgoing track's singer may ride on over it for `bars2` bars more. What has been taken out of the two
@@ -140,11 +163,36 @@ type Options = {
   earliest: number;
   keyA?: Key;
   keyB?: Key;
-  /** The move the last drop used: not the same one twice in a row */
-  avoid?: Move;
+  /** What the last transitions used: not the same tool again while another fits */
+  recent?: Recent;
+  want?: Want;
 };
 
-const fade = (a: Analysis, b: Analysis, earliest: number, seconds: number, note: string): Plan => {
+/** The first of `fitting` (best first) that isn't among the last ones used; if all of them are, the one used longest ago */
+const fresh = <T>(fitting: T[], used: T[] | undefined): T | undefined => {
+  const last = (used ?? []).slice(0, 3);
+  return fitting.find((m) => !last.includes(m)) ?? [...fitting].sort((x, y) => last.indexOf(y) - last.indexOf(x))[0];
+};
+
+/** How loud bar `i` of a track is against the track at full level (dB, 0 and up: all of it is playing) */
+const barLevel = (a: Analysis, i: number) => (i >= 0 && i < a.barEnergy.length ? a.barEnergy[i] - a.fullLevel : -99);
+/** The bar that position t is in (-1: before the first) */
+const barIndex = (a: Analysis, t: number) => {
+  let i = -1;
+  for (let k = 0; k < a.bars.length && a.bars[k] <= t + 0.05; k++) i = k;
+  return i;
+};
+/** Whether the track is in full swing in the bar that ends at t (drums and all: something to repeat, chop or spin) */
+const hotBefore = (a: Analysis, t: number) => barLevel(a, barIndex(a, t - 0.3)) >= -5;
+/** ...and in the bar that starts at t (something that lands) */
+const hotFrom = (a: Analysis, t: number) => barLevel(a, barIndex(a, t + 0.3)) >= -5;
+
+/** A crossfade between tracks that hold no beat takes turns in how the outgoing one leaves: into a reverb, closing down, as it is */
+const FADES: Style[] = ["wash", "muffle", "plain"];
+const fadeStyle = (recent: Recent | undefined, want?: Want) => (want?.style && FADES.includes(want.style) ? want.style : (fresh(FADES, recent?.fades?.slice(0, 2)) ?? "plain"));
+const FADE_HOW: Record<string, string> = { wash: ", the old one into a reverb", muffle: ", the old one closing down", plain: "" };
+
+const fade = (a: Analysis, b: Analysis, earliest: number, seconds: number, note: string, style?: Style): Plan => {
   const end = a.lastSound;
   let d = Math.max(0.3, Math.min(seconds, end - earliest));
   let aStart = Math.max(earliest, end - d);
@@ -153,7 +201,7 @@ const fade = (a: Analysis, b: Analysis, earliest: number, seconds: number, note:
     aStart = Math.max(aStart - 2, Math.min(aStart, a.outroStart + 2));
     d = Math.min(d, end - aStart);
   }
-  return { kind: "fade", aStart, duration: d, bStart: b.firstSound, bAt: 0, swapAt: d / 2, note };
+  return { kind: "fade", aStart, duration: d, bStart: b.firstSound, bAt: 0, swapAt: d / 2, style, note: note + (FADE_HOW[style ?? "plain"] ?? "") };
 };
 
 const cut = (a: Analysis, b: Analysis, earliest: number, note: string): Plan => {
@@ -163,28 +211,82 @@ const cut = (a: Analysis, b: Analysis, earliest: number, note: string): Plan => 
 
 /**
  * Tempos too far apart to blend: the two tracks never play together. The outgoing one leaves over the beats
- * before a bar line, and the incoming one lands on that line with its own first beat. How it leaves follows
- * where the tempo is going (up: filtered thinner and thinner, so the new track arrives as a release; down:
- * braked like a record), and is never the same twice in a row.
+ * before a bar line, and the incoming one lands on that line with its own first beat. How it leaves is one of
+ * the DJ's moves (see Move), the one that suits the two tracks best that wasn't used the last few times:
+ * a track in full swing can be repeated, chopped or spun back, one that has thinned out goes into a reverb or
+ * an echo; a move that builds up (a roll, a gate, a stutter) wants a new track that lands with something; the
+ * tempo going up is a release (filtered thinner, rolled), going down a stop (braked, spun back, muffled).
  *   aCut: the bar line; room: seconds available before it; longest: the most beats a move may take
  */
-const drop = (aCut: number, room: number, longest: number, pA: number, pB: number, bStart: number, avoid: Move | undefined, where: string): Plan | undefined => {
-  // The filter move takes two bars (one when two would run past five seconds, or there's no room)
-  let filterBeats = 0;
+type DropAt = {
+  aCut: number;
+  room: number;
+  longest: number;
+  pA: number;
+  /** The incoming track's own beat */
+  pB: number;
+  bStart: number;
+  recent?: Recent;
+  want?: Want;
+  where: string;
+  /** The outgoing track is in full swing up to the line, and its grid is on its kick */
+  hotA: boolean;
+  kickA: boolean;
+  /** The incoming track starts in full swing, on a kick */
+  hotB: boolean;
+  kickB: boolean;
+};
+const drop = ({ aCut, room, longest, pA, pB, bStart, recent, want, where, hotA, kickA, hotB, kickB }: DropAt): Plan | undefined => {
+  // The long moves take two bars (one when two would run past five seconds, or there's no room)
+  let long = 0;
   for (const n of [8, 4]) {
-    if (!filterBeats && n <= longest && n * pA <= 5 && n * pA <= room) filterBeats = n;
+    if (!long && n <= longest && n * pA <= 5 && n * pA <= room) long = n;
   }
-  // A brake takes about as long as a record does to stop
-  const brakeBeats = pA < 0.6 ? 2 : 1;
-  const length: Record<Move, number> = { sweep: filterBeats, brake: brakeBeats * pA <= room ? brakeBeats : 0 };
-  const order: Move[] = pB < pA ? ["sweep", "brake"] : ["brake", "sweep"];
-  const possible = order.filter((m) => length[m] > 0);
-  const move = possible.find((m) => m !== avoid) ?? possible[0];
+  // A brake takes about as long as a record does to stop, and so does spinning one back
+  const short = pA < 0.6 ? 2 : 1;
+  const fits = (beats: number) => (beats * pA <= room ? beats : 0);
+  // (a stutter: the outgoing track is echoed out a beat or two before the line, and the new one's first beat fills the last of them)
+  const before = pB <= pA * 1.05 ? 1 : 2;
+  const length: Record<Move, number> = {
+    sweep: long,
+    muffle: long,
+    wash: long,
+    roll: hotA && kickA ? long : 0,
+    gate: hotA && long ? 4 : 0,
+    brake: fits(short),
+    spin: hotA ? fits(short) : 0,
+    echo: fits(1),
+    stutter: hotB && kickB && pB <= 0.75 ? fits(before + 1) : 0,
+  };
+  const up = pB < pA;
+  let order: Move[];
+  if (hotA && hotB) order = up ? ["roll", "echo", "gate", "spin", "sweep", "stutter", "muffle", "brake", "wash"] : ["spin", "echo", "brake", "roll", "muffle", "stutter", "gate", "sweep", "wash"];
+  else if (hotA) order = up ? ["echo", "wash", "sweep", "spin", "muffle", "brake"] : ["echo", "brake", "wash", "muffle", "spin", "sweep"];
+  else if (hotB) order = up ? ["sweep", "echo", "stutter", "wash", "muffle", "brake"] : ["muffle", "echo", "stutter", "brake", "wash", "sweep"];
+  else order = up ? ["wash", "echo", "sweep", "muffle", "brake"] : ["wash", "echo", "muffle", "brake", "sweep"];
+  const move =
+    want?.move && length[want.move] > 0
+      ? want.move
+      : fresh(
+          order.filter((m) => length[m] > 0),
+          recent?.moves,
+        );
   if (!move) return undefined;
   const beats = length[move];
   const L = beats * pA;
-  const how = move === "sweep" ? `filtered away over ${beats} beats` : `record brake over ${beats} beat${beats > 1 ? "s" : ""}`;
-  return { kind: "drop", move, aStart: aCut - L, duration: L, bStart, bAt: L, swapAt: L, beats, period: pA, note: `${how}, new track lands on ${where}, ${(60 / pA).toFixed(1)} → ${(60 / pB).toFixed(1)} BPM` };
+  const over = `over ${beats} beat${beats > 1 ? "s" : ""}`;
+  const how: Record<Move, string> = {
+    sweep: `filtered away ${over}`,
+    muffle: `muffled ${over}`,
+    wash: `into a reverb ${over}`,
+    roll: `its last beat repeated faster and faster ${over}`,
+    gate: `chopped in time ${over}`,
+    brake: `record brake ${over}`,
+    spin: `spun back ${over}`,
+    echo: "cut with an echo",
+    stutter: `echoed out ${before} beat${before > 1 ? "s" : ""} early, the new track tapping its way in`,
+  };
+  return { kind: "drop", move, aStart: aCut - L, duration: L, bStart, bAt: L, swapAt: L, beats, period: pA, periodB: pB, note: `${how[move]}, new track lands on ${where}, ${(60 / pA).toFixed(1)} → ${(60 / pB).toFixed(1)} BPM` };
 };
 
 const barAtOrAfter = (a: Analysis, g: Grid, t: number) => {
@@ -205,8 +307,42 @@ type NowOptions = {
   from: number;
   keyA?: Key;
   keyB?: Key;
-  /** The move the last drop used: not the same one twice in a row */
-  avoid?: Move;
+  /** What the last transitions used: not the same tool again while another fits */
+  recent?: Recent;
+  want?: Want;
+};
+
+/**
+ * How a blend's two tracks cross (see Style). Where the incoming track's main section arrives on the line the bass
+ * changes hands on, and comes up by 3 dB or more there, that line is a landing: the outgoing track can be cut on it
+ * (with an echo, or after a roll if it is still in full swing with its grid on its kick). Otherwise the bass swap
+ * as it always was (filtered for two dense songs) takes turns with the muffled one.
+ *   swapBeat: the beat of the window the bass changes hands on; bodyAt: the beat the incoming track's main section starts on
+ */
+const blendStyle = (a: Analysis, b: Analysis, gA: Grid, aStart: number, bStart: number, pA: number, pB: number, beats: number, swapBeat: number, bodyAt: number, dense: boolean, recent: Recent | undefined, want?: Want): Style => {
+  const fitting: Style[] = [];
+  const line = aStart + swapBeat * pA;
+  const landing = bodyAt === swapBeat && swapBeat >= 8 && swapBeat <= beats - 4;
+  if (landing) {
+    const at = barIndex(b, bStart + bodyAt * pB + 0.3);
+    const lift = barLevel(b, at) - barLevel(b, at - 1);
+    if (lift >= 3 && barLevel(b, at) >= -5) {
+      // (a roll is a build: what it builds up to has to be as loud as what it is made of, each against its own track's loudness)
+      const before = barIndex(a, line - 0.3);
+      const pays = before >= 0 && b.barEnergy[at] - b.loud >= a.barEnergy[before] - a.loud - 2;
+      if (pays && gA.onKick && hotBefore(a, line)) fitting.push(lift >= 6 ? "roll" : "echo", lift >= 6 ? "echo" : "roll");
+      else fitting.push("echo");
+    }
+  }
+  fitting.push(dense ? "filter" : "swap", "muffle");
+  if (want?.style && fitting.includes(want.style)) return want.style;
+  return fresh(fitting, recent?.blends?.slice(0, landing ? 2 : 1)) ?? "swap";
+};
+/** A blend that ends on the line its style cuts the outgoing track on (echo, roll): the window is only as long as that */
+const cutOnLine = (plan: Plan, pA: number, swapBeat: number): Plan => {
+  if (plan.style !== "echo" && plan.style !== "roll") return plan;
+  const d = swapBeat * pA;
+  return { ...plan, duration: d, beats: swapBeat, swapAt: d, bassSwap: d, fadeIn: d, fadeOutFrom: d, note: `${plan.note}; the old one ${plan.style === "roll" ? "rolls into" : "is cut with an echo on"} beat ${swapBeat}, where the new one's main section lands` };
 };
 
 /**
@@ -219,9 +355,9 @@ export const planNow = (a: Analysis, b: Analysis, opts: NowOptions): Plan => {
   const { from } = opts;
   const remaining = a.lastSound - from;
   if (opts.mixing === "none" || remaining < 1.2) return { kind: "cut", aStart: Math.min(from, a.lastSound - 0.06), duration: 0.06, bStart: b.firstSound, bAt: 0.03, swapAt: 0.03, note: opts.mixing === "none" ? "mixing off" : "no time left" };
-  const fadeNow = (seconds: number, note: string): Plan => {
+  const fadeNow = (seconds: number, note: string, style?: Style): Plan => {
     const d = Math.max(0.3, Math.min(seconds, remaining));
-    return { kind: "fade", aStart: from, duration: d, bStart: b.firstSound, bAt: 0, swapAt: d / 2, note };
+    return { kind: "fade", aStart: from, duration: d, bStart: b.firstSound, bAt: 0, swapAt: d / 2, style, note: note + (FADE_HOW[style ?? "plain"] ?? "") };
   };
   if (opts.mixing === "crossfade") return fadeNow(4, "crossfade only");
 
@@ -230,7 +366,7 @@ export const planNow = (a: Analysis, b: Analysis, opts: NowOptions): Plan => {
   const tail = usable(a.tail) ? a.tail : null;
   const gA = from > a.lastSound - 60 ? (tail ?? whole) : (whole ?? tail);
   const gB = usable(b.head) ? b.head : usable(b.grid) ? b.grid : null;
-  if (!gA || !gB) return fadeNow(5, "no steady beat");
+  if (!gA || !gB) return fadeNow(5, "no steady beat", fadeStyle(opts.recent, opts.want));
 
   const pA = gA.period;
   let mult = 1;
@@ -260,23 +396,29 @@ export const planNow = (a: Analysis, b: Analysis, opts: NowOptions): Plan => {
         const middle = Math.round(beats / 2 / 8) * 8 || Math.round(beats / 2 / 4) * 4;
         const swapBeat = bodyAt >= beats * 0.3 && bodyAt < middle ? bodyAt : middle;
         const stretched = Math.abs(speed - 1) > 2e-5;
-        return {
-          kind: "blend",
-          aStart,
-          duration,
-          bStart,
-          bAt: 0,
-          swapAt: swapBeat * pA,
-          beats,
-          period: pA,
-          speed,
-          glide: stretched ? Math.min(32 * pA, 16) : 0,
-          bassSwap: swapBeat * pA,
-          fadeIn: swapBeat * pA * 0.85,
-          fadeOutFrom: swapBeat * pA,
-          style: beats >= 16 ? "filter" : "swap",
-          note: `${beats}-beat (${Math.round(beats / 4)}-bar) blend right away at ${(60 / pA).toFixed(1)} BPM, bass swap on beat ${swapBeat}, incoming ${speed >= 1 ? "+" : ""}${((speed - 1) * 100).toFixed(1)}%${mult !== 1 ? ` (${mult}x time)` : ""}, intro ${introBeats} beats`,
-        };
+        // (the outgoing track is in full swing: thinned out after the handover, or one of the other ways)
+        const style = blendStyle(a, b, gA, aStart, bStart, pA, pB, beats, swapBeat, bodyAt, beats >= 16, opts.recent, opts.want);
+        return cutOnLine(
+          {
+            kind: "blend",
+            aStart,
+            duration,
+            bStart,
+            bAt: 0,
+            swapAt: swapBeat * pA,
+            beats,
+            period: pA,
+            speed,
+            glide: stretched ? Math.min(32 * pA, 16) : 0,
+            bassSwap: swapBeat * pA,
+            fadeIn: swapBeat * pA * 0.85,
+            fadeOutFrom: swapBeat * pA,
+            style,
+            note: `${style === "muffle" ? "muffled " : ""}${beats}-beat (${Math.round(beats / 4)}-bar) blend right away at ${(60 / pA).toFixed(1)} BPM, bass swap on beat ${swapBeat}, incoming ${speed >= 1 ? "+" : ""}${((speed - 1) * 100).toFixed(1)}%${mult !== 1 ? ` (${mult}x time)` : ""}, intro ${introBeats} beats`,
+          },
+          pA,
+          swapBeat,
+        );
       }
     }
   }
@@ -287,10 +429,16 @@ export const planNow = (a: Analysis, b: Analysis, opts: NowOptions): Plan => {
   if (aCut > a.lastSound - 0.1) return fadeNow(3, "too close to the end");
   let bStart = bIn;
   if (introBeats > 16) bStart = bIn + Math.floor((introBeats - 16) / 4) * 4 * pB;
-  let plan = drop(aCut, aCut - from, 4, pA, gB.period, bStart, opts.avoid, "the next bar");
-  // (A bar further on, if that's what it takes not to leave the same way as last time)
+  const at = (line: number) =>
+    drop({ aCut: line, room: line - from, longest: 4, pA, pB: gB.period, bStart, recent: opts.recent, want: opts.want, where: "the next bar", hotA: hotBefore(a, line), kickA: !!gA.onKick, hotB: hotFrom(b, bStart), kickB: !!gB.onKick });
+  let plan = at(aCut);
+  // (A bar further on, if that's what it takes not to leave the way the last two did: there is room for more of the moves there)
   const later = aCut + 4 * pA;
-  if (plan && plan.move === opts.avoid && later <= a.lastSound - 0.1) plan = drop(later, later - from, 4, pA, gB.period, bStart, opts.avoid, "the next bar") ?? plan;
+  const lately = opts.recent?.moves?.slice(0, 2) ?? [];
+  if (plan?.move && lately.includes(plan.move) && later <= a.lastSound - 0.1) {
+    const other = at(later);
+    if (other?.move && !lately.includes(other.move)) plan = other;
+  }
   return plan ?? fadeNow(3, "no room for a move");
 };
 
@@ -303,7 +451,7 @@ export const planTransition = (a: Analysis, b: Analysis, opts: Options): Plan =>
   const gA = usable(a.tail) ? a.tail : usable(a.grid) ? a.grid : null;
   const gB = usable(b.head) ? b.head : usable(b.grid) ? b.grid : null;
   // Tracks without a steady grid (ambient, classical, rubato, a tempo that moves): a plain crossfade suits them best
-  if (!gA || !gB) return fade(a, b, earliest, 7, "no steady beat");
+  if (!gA || !gB) return fade(a, b, earliest, 7, "no steady beat", fadeStyle(opts.recent, opts.want));
 
   const pA = gA.period;
   // The incoming tempo may relate as double or half time
@@ -362,23 +510,28 @@ export const planTransition = (a: Analysis, b: Analysis, opts: Options): Plan =>
       const middle = Math.round(beats / 2 / 8) * 8 || Math.round(beats / 2 / 4) * 4;
       const swapBeat = bodyAt >= beats * 0.3 && bodyAt < middle ? bodyAt : middle;
       const stretched = Math.abs(speed - 1) > 2e-5;
-      return {
-        kind: "blend",
-        aStart,
-        duration,
-        bStart,
-        bAt: 0,
-        swapAt: swapBeat * pA,
-        beats,
-        period: pA,
-        speed,
-        glide: stretched ? Math.min(32 * pA, 16) : 0,
-        bassSwap: swapBeat * pA,
-        fadeIn: swapBeat * pA * 0.85,
-        fadeOutFrom: swapBeat * pA,
-        style: dense ? "filter" : "swap",
-        note: `${dense ? "filtered " : ""}${beats}-beat (${Math.round(beats / 4)}-bar) blend at ${(60 / pA).toFixed(1)} BPM, bass swap on beat ${swapBeat}, incoming ${speed >= 1 ? "+" : ""}${((speed - 1) * 100).toFixed(1)}%${mult !== 1 ? ` (${mult}x time)` : ""}, intro ${introBeats} / outro ${outroBeats} beats`,
-      };
+      const style = blendStyle(a, b, gA, aStart, bStart, pA, pB, beats, swapBeat, bodyAt, dense, opts.recent, opts.want);
+      return cutOnLine(
+        {
+          kind: "blend",
+          aStart,
+          duration,
+          bStart,
+          bAt: 0,
+          swapAt: swapBeat * pA,
+          beats,
+          period: pA,
+          speed,
+          glide: stretched ? Math.min(32 * pA, 16) : 0,
+          bassSwap: swapBeat * pA,
+          fadeIn: swapBeat * pA * 0.85,
+          fadeOutFrom: swapBeat * pA,
+          style,
+          note: `${style === "filter" ? "filtered " : style === "muffle" ? "muffled " : ""}${beats}-beat (${Math.round(beats / 4)}-bar) blend at ${(60 / pA).toFixed(1)} BPM, bass swap on beat ${swapBeat}, incoming ${speed >= 1 ? "+" : ""}${((speed - 1) * 100).toFixed(1)}%${mult !== 1 ? ` (${mult}x time)` : ""}, intro ${introBeats} / outro ${outroBeats} beats`,
+        },
+        pA,
+        swapBeat,
+      );
     }
     // No room for a long one: an eight-beat blend on the last bars
     {
@@ -437,5 +590,8 @@ export const planTransition = (a: Analysis, b: Analysis, opts: Options): Plan =>
   let bStart = bIn;
   // Don't follow a hard cut with a long sparse intro
   if (introBeats > 16) bStart = bIn + Math.floor((introBeats - 16) / 4) * 4 * pB;
-  return drop(aCut, aCut - earliest - 0.3, 8, pA, gB.period, bStart, opts.avoid, "the bar") ?? fade(a, b, earliest, 5, "past the mix-out point");
+  return (
+    drop({ aCut, room: aCut - earliest - 0.3, longest: 8, pA, pB: gB.period, bStart, recent: opts.recent, want: opts.want, where: "the bar", hotA: hotBefore(a, aCut), kickA: !!gA.onKick, hotB: hotFrom(b, bStart), kickB: !!gB.onKick }) ??
+    fade(a, b, earliest, 5, "past the mix-out point")
+  );
 };

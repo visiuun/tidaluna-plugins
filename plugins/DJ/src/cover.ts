@@ -270,7 +270,7 @@ const frameAt = (tr, t) => {
     // A blend: the new cover works its way in up to the bass handover, moves ahead there, and the old
     // one has gone a little before the old track has
     let sw = (tr.swap - tr.start) / span;
-    if (!(sw > 0.15 && sw < 0.9)) sw = 0.55;
+    if (!(sw > 0.15 && sw < 0.95)) sw = 0.55;
     const jump = Math.min(0.06, (1 - sw) / 3);
     if (tau < sw) p = 0.44 * smooth(tau / sw);
     else if (tau < sw + jump) p = 0.44 + 0.16 * smooth((tau - sw) / jump);

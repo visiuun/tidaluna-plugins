@@ -2,7 +2,8 @@
 // 32-bit app whose page can use about 2 GB, and decoded audio (75 MB a track) pushed it over the edge.
 // Here the audio has its own memory, and all of it is handed back when the page is closed.
 //
-// Decks each have a bass EQ, a filter and a fader; there is a voice channel and a limiter on the way out.
+// Decks each have a bass EQ, two filters (one from below, one from above) and a fader, and the effects a move
+// calls for (an echo, a reverb); there is a voice channel and a limiter on the way out.
 // Everything is scheduled on the Web Audio clock, so transitions land on the exact sample.
 // The host calls window.__mixer.call(method, args); every reply carries the clock so the host can mirror it.
 (() => {
@@ -12,6 +13,9 @@
   // A deck's filter at rest is set to 0 Hz, where it is no filter at all: every sample passes as it is.
   // This is where a sweep starts from (ramps can't start at zero): far enough below the music to leave bass alone
   const HP_IDLE = 1;
+  // ...and the filter from above at rest is at half the sample rate, where it is no filter either. A sweep down
+  // starts from here: far enough above the music to leave the top alone
+  const LP_OPEN = 19000;
   const curve = (fn, n = 96) => Float32Array.from({ length: n }, (_, i) => fn(i / (n - 1)));
   const FADE_IN = curve((x) => Math.sin((x * Math.PI) / 2));
   const FADE_OUT = curve((x) => Math.cos((x * Math.PI) / 2));
@@ -478,13 +482,18 @@ registerProcessor("dj-limiter", Limiter);
     hp.type = "highpass";
     hp.frequency.value = 0;
     hp.Q.value = 0.7;
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = ctx.sampleRate / 2;
+    lp.Q.value = 0.7;
     const fader = ctx.createGain();
     const trim = ctx.createGain();
     trim.gain.value = t.gain;
     // (post: where a move's own filters go in, after the fader. At rest it passes the sound through as it is)
     const post = ctx.createGain();
-    low.connect(hp).connect(fader).connect(post).connect(trim).connect(music);
-    const deck = { id, trackId, buffer: t.buffer, low, hp, fader, post, trim, sources: [], map: [], stopAt: Infinity };
+    low.connect(hp).connect(lp).connect(fader).connect(post).connect(trim).connect(music);
+    // (fx: what a move has added to the deck, see EFFECTS: let go of with it)
+    const deck = { id, trackId, buffer: t.buffer, low, hp, lp, fader, post, trim, sources: [], map: [], stopAt: Infinity, fx: [] };
     decks.set(id, deck);
     return deck;
   };
@@ -629,6 +638,8 @@ registerProcessor("dj-limiter", Limiter);
   };
   const stopSources = (deck, when) => {
     for (const s of deck.sources) {
+      // (one that ends before that by itself, a cut of a roll, is left to: a later stop would take the place of its own)
+      if (s.until !== undefined && s.until <= when + 0.03) continue;
       try {
         s.stop(when + 0.03);
       } catch {}
@@ -667,11 +678,146 @@ registerProcessor("dj-limiter", Limiter);
       s.buffer = null;
     }
     deck.sources = [];
+    for (const n of deck.fx) {
+      try {
+        n.disconnect();
+      } catch {}
+    }
+    deck.fx = [];
     deck.trim.disconnect();
     deck.buffer = null;
     decks.delete(deck.id);
   };
   const soon = (t, lead = 0.06) => Math.max(t, ctx.currentTime + lead);
+
+  // ------------------ EFFECTS ------------------
+  // What a DJ reaches for besides the faders and the EQ, for the moves of a transition (see the transition).
+  // An effect takes a deck's sound before its fader (so the deck can be cut and the effect ring on) and comes
+  // back after it, on the deck's way out: whatever takes the deck down there (a skip, a line from the DJ)
+  // takes its effects down with it. Each is made when a move asks for it and goes with the deck.
+  /**
+   * An echo: what is sent into it comes round again `time` later, and again, each time fainter (`again` of the
+   * time before) and thinner (no bass, less top: it rings out over another track's bass and cymbals).
+   * `send`: how much of the deck goes into it (0 at first)
+   */
+  const echoOf = (deck, time, again = 0.55, level = 0.65, from = deck.lp) => {
+    const send = ctx.createGain();
+    send.gain.value = 0;
+    const delay = ctx.createDelay(2);
+    delay.delayTime.value = Math.min(1.9, time);
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 320;
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 4600;
+    const back = ctx.createGain();
+    back.gain.value = again;
+    const wet = ctx.createGain();
+    wet.gain.value = level;
+    from.connect(send);
+    send.connect(delay).connect(hp).connect(lp).connect(wet).connect(deck.post);
+    lp.connect(back).connect(delay);
+    deck.fx.push(send, delay, hp, lp, back, wet);
+    // (how long it rings on after the last of the sound went in: down 40 dB)
+    return { send: send.gain, tail: time * Math.ceil(Math.log(0.01) / Math.log(again)) + 0.3 };
+  };
+  /** Opens a send from `from` and shuts it at `to` (what went in until then rings on) */
+  const sendBetween = (send, from, to, level = 1) => {
+    from = Math.max(from, ctx.currentTime + 0.03);
+    if (to - from < 0.05) return;
+    send.setValueAtTime(0, from);
+    send.linearRampToValueAtTime(level, from + 0.03);
+    send.setValueAtTime(level, to - 0.01);
+    send.linearRampToValueAtTime(0, to + 0.02);
+  };
+  // A reverb: a large room, made of noise that dies away over two and a half seconds (the same every time:
+  // the noise is worked out, not drawn). As loud as what goes into it.
+  const ROOM_SECONDS = 2.6;
+  let room;
+  const roomSound = () => {
+    if (room) return room;
+    const sr = ctx.sampleRate;
+    const n = Math.round(ROOM_SECONDS * sr);
+    room = ctx.createBuffer(2, n, sr);
+    let seed = 22222;
+    const noise = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2147483648 - 1);
+    for (let c = 0; c < 2; c++) {
+      const d = room.getChannelData(c);
+      let power = 0;
+      // (darker as it dies away, as a room is: the noise through a filter that closes)
+      let y = 0;
+      for (let i = 0; i < n; i++) {
+        const t = i / sr;
+        const k = 0.55 * Math.exp(-t * 1.1) + 0.06;
+        y += k * (noise() - y);
+        // (it builds for a few hundredths of a second, then dies away: 60 dB in the time it lasts)
+        const v = y * Math.min(1, t / 0.03) * Math.exp((-6.9 * t) / ROOM_SECONDS);
+        d[i] = v;
+        power += v * v;
+      }
+      const k = 1 / Math.sqrt(power);
+      for (let i = 0; i < n; i++) d[i] *= k;
+    }
+    return room;
+  };
+  const washOf = (deck, level = 0.6) => {
+    const send = ctx.createGain();
+    send.gain.value = 0;
+    const verb = ctx.createConvolver();
+    verb.normalize = false;
+    verb.buffer = roomSound();
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 240;
+    const wet = ctx.createGain();
+    wet.gain.value = level;
+    deck.lp.connect(send);
+    send.connect(verb).connect(hp).connect(wet).connect(deck.post);
+    deck.fx.push(send, verb, hp, wet);
+    return { send: send.gain, tail: ROOM_SECONDS };
+  };
+  /** A deck that is playing nothing but its own track, untouched, from one source: one whose sound can be cut up and played again */
+  const ownSound = (deck, t) => {
+    const last = deck.map[deck.map.length - 1];
+    return !!last && last.t <= t && last.rate === 1 && deck.sources.length === 1 && deck.sources[0].buffer === deck.buffer;
+  };
+  // A cut inside a deck's sound (one stretch of it stopped, another started) lands in the middle of a wave:
+  // a click. The fader closes over the four milliseconds before each and opens over the three after it. The
+  // stretch that starts is started those three early, so it is all the way up where its first hit is.
+  const CUT_LEAD = 132 / SR;
+  const closeOver = (g, T, level) => {
+    g.setValueAtTime(level, T - CUT_LEAD - 0.004);
+    g.linearRampToValueAtTime(0, T - CUT_LEAD);
+    g.linearRampToValueAtTime(level, T);
+  };
+  /**
+   * A roll: from t0 the deck plays the beat it is on again and again, in shorter and shorter cuts (whole beats,
+   * halves, quarters, eighths: `cuts`, in beats), up to `end`. The deck must be on its own sound (see ownSound).
+   */
+  const rollCuts = (beats) => (beats >= 8 ? [1, 1, 1, 1, 0.5, 0.5, 0.5, 0.5, 0.25, 0.25, 0.25, 0.25, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125] : [1, 1, 0.5, 0.5, 0.25, 0.25, 0.125, 0.125, 0.125, 0.125]);
+  const roll = (deck, t0, beat, cuts, level = 1) => {
+    const pos = onSample(positionAt(deck, t0));
+    const g = deck.fader.gain;
+    let T = onSample(t0 + cuts[0] * beat);
+    // (the first of them is the track itself, playing on)
+    for (const s of deck.sources) {
+      try {
+        s.stop(T - CUT_LEAD);
+        s.until = T - CUT_LEAD;
+      } catch {}
+    }
+    for (let k = 1; k < cuts.length; k++) {
+      const next = onSample(T + cuts[k] * beat);
+      closeOver(g, T, level);
+      const s = source(deck, deck.buffer);
+      s.start(T - CUT_LEAD, Math.max(0, pos - CUT_LEAD));
+      s.stop(next - CUT_LEAD);
+      s.until = next - CUT_LEAD;
+      T = next;
+    }
+    return T;
+  };
 
   // ------------------ BEAT LOCK ------------------
   // The grids from the analysis put two tracks within a few milliseconds of each other. This closes the
@@ -2664,6 +2810,48 @@ registerProcessor("dj-limiter", Limiter);
           settleTrim(b, st, tb, skip);
         } else play(b, tb, plan.bStart + skip);
         const plannedBeat = Math.round((plan.bassSwap ?? D / 2) / beat);
+        if (plan.style === "echo" || plan.style === "roll") {
+          // The outgoing track is cut on a line: the one where the incoming track's main section arrives (the
+          // end of this window; with the incoming track moved whole beats for its pattern, that many earlier).
+          // Up to it the new track builds underneath, without its bass; on it the old one is gone, but for its
+          // last beat ringing on, and the new one is there whole. With a roll, the old one spends its last bar
+          // on its last beat, again and again, in shorter and shorter cuts.
+          const cutBeat = Math.max(4, plannedBeat - shift);
+          const Tc = onSample(t0 + cutBeat * beat);
+          const rolled = plan.style === "roll" && cutBeat >= 8 && ownSound(a, Tc - 4 * beat);
+          b.fader.gain.setValueAtTime(0, t0);
+          b.fader.gain.setValueCurveAtTime(
+            FADE_IN.map((v) => v * 0.8),
+            t0,
+            Tc - t0 - 0.06,
+          );
+          b.fader.gain.setValueAtTime(0.8, Tc - 0.05);
+          b.fader.gain.linearRampToValueAtTime(1, Tc);
+          // (the bass changes hands in the gap just before the line, as in every blend)
+          const swapFrom = Math.max(t0 + 0.02, Tc - Math.min(0.09, beat * 0.2));
+          b.low.gain.setValueAtTime(BASS_CUT_DB, t0);
+          b.low.gain.setValueAtTime(BASS_CUT_DB, swapFrom);
+          b.low.gain.linearRampToValueAtTime(0, swapFrom + 0.05);
+          const g = a.fader.gain;
+          g.setValueAtTime(1, t0);
+          const echo = echoOf(a, (beat > 0.6 ? 0.5 : 0.75) * beat, rolled ? 0.45 : 0.55);
+          if (rolled) {
+            const from = onSample(Tc - 4 * beat);
+            roll(a, from, beat, rollCuts(4));
+            // (thinner as the cuts get shorter, so that it is the new track's bass that lands)
+            a.hp.frequency.setValueAtTime(HP_IDLE, from + 2 * beat);
+            a.hp.frequency.exponentialRampToValueAtTime(60, from + 2 * beat + 0.05);
+            a.hp.frequency.exponentialRampToValueAtTime(220, Tc);
+          }
+          sendBetween(echo.send, Tc - (rolled ? 0.5 : 1) * beat, Tc);
+          g.setValueAtTime(1, Tc - 0.03);
+          g.linearRampToValueAtTime(0, Tc);
+          const out = Tc + echo.tail;
+          makeRoom(a, b, t0, Math.min(D / 2, (Tc - t0) / 2), Tc + 0.5);
+          stopSources(a, Tc);
+          a.stopAt = out;
+          return { swap: Tc, end: Tc, out, bStart: tb, nudgeMs: Math.round(nudge * 10000) / 10, beatShift: shift, bassBeat: cutBeat, style: rolled ? "roll" : "echo" };
+        }
         const swapBeat =
           D >= 12 * beat
             ? st
@@ -2688,8 +2876,23 @@ registerProcessor("dj-limiter", Limiter);
         const swapFrom = Math.max(t0 + 0.02, swap - Math.min(0.09, beat * 0.2));
         const swapTo = swapFrom + 0.05;
         handBass(a, b, aCurve, t0, D, swapFrom, swapTo, end);
-        // ...and what's left of the outgoing track is filtered up and away
-        if (plan.style === "filter") {
+        // ...and what's left of the outgoing track is filtered away
+        if (plan.style === "muffle") {
+          // From above, both of them: the incoming track comes in as if from the next room and opens up over
+          // the first half, until all of it is there; over the second the outgoing one closes down the same
+          // way, until only a murmur of it is left under the new track. (Whenever the bass changes hands: a
+          // filter from above leaves a bassline as it is.)
+          const from = Math.max(ctx.currentTime + 0.02, Math.min(tb, t0) - 0.02);
+          const mid = t0 + Math.round(D / beat / 2) * beat;
+          b.lp.frequency.setValueAtTime(420, from);
+          b.lp.frequency.setValueAtTime(420, t0);
+          b.lp.frequency.exponentialRampToValueAtTime(LP_OPEN, mid);
+          b.lp.frequency.setValueAtTime(ctx.sampleRate / 2, mid + 0.01);
+          a.lp.frequency.setValueAtTime(LP_OPEN, mid);
+          a.lp.frequency.exponentialRampToValueAtTime(320, end);
+          a.lp.Q.setValueAtTime(0.7, mid);
+          a.lp.Q.linearRampToValueAtTime(4, end);
+        } else if (plan.style === "filter") {
           // Two dense songs: once its bass has been handed over, the outgoing one is thinned from below,
           // leaving room for the incoming one. Not before: sweeping a filter up through a bassline that
           // is still playing takes the bottom out of the mix, and reshapes the bass so that its peaks
@@ -3449,20 +3652,52 @@ registerProcessor("dj-limiter", Limiter);
         a.fader.gain.setValueCurveAtTime(FADE_OUT, t0, D);
         makeRoom(a, b, t0, D / 2, end);
         stopSources(a, end);
-        return { swap: t0 + plan.swapAt, end, bStart: t0 };
+        if (plan.style === "wash" && D > 2) {
+          // The outgoing track goes into a reverb as it leaves: more and more of it is the room, which rings on after it
+          // (half of it at the most: the track is on its way down, and what is taken is taken before its fader)
+          const verb = washOf(a, 0.8);
+          verb.send.setValueAtTime(0, t0);
+          verb.send.setValueCurveAtTime(
+            curve((x) => 0.55 * x),
+            t0,
+            D - 0.05,
+          );
+          verb.send.linearRampToValueAtTime(0, end + 0.05);
+          a.stopAt = end + verb.tail;
+        } else if (plan.style === "muffle" && D > 2) {
+          // ...or closes down as it leaves, as if a door shut on it
+          a.lp.frequency.setValueAtTime(LP_OPEN, t0);
+          a.lp.frequency.exponentialRampToValueAtTime(500, end);
+        }
+        return { swap: t0 + plan.swapAt, end, bStart: t0, style: plan.style };
       }
       if (plan.kind === "drop") {
         // Tempos too far apart to blend, so the two never play together: the outgoing track leaves over
         // the beats before a bar line, and the incoming one lands on that line at full level
         const g = a.fader.gain;
         const OUT = 0.03; // the very end is faded, so the cut can't click
-        // A deck still inside its own tempo-shifted lead-in changes sources on a schedule: no braking it
+        const beat = plan.period || D;
+        const bStart = onSample(t0 + plan.bAt);
+        // A deck still inside its own tempo-shifted lead-in changes sources on a schedule: no braking it,
+        // and nothing that cuts its sound up (after a mashup, with its sound in pieces, neither)
         const last = a.map[a.map.length - 1];
         const settled = !!last && last.t <= t0 && last.rate === 1;
-        const move = plan.move === "brake" && !settled ? "sweep" : plan.move;
+        const own = ownSound(a, t0);
+        let move = plan.move;
+        if (move === "brake" && !settled) move = "sweep";
+        if (move === "roll" && !own) move = "sweep";
+        if (move === "spin" && !own) move = "echo";
+        // (how long the outgoing deck's effects ring on after it has gone)
+        let tail = 0;
+        // (the new track's own start, where a move plays some of it early)
+        let landed = false;
         // (A deck that has only just been mixed in may still be on its way up: that ends here)
         if (g.cancelAndHoldAtTime) g.cancelAndHoldAtTime(t0);
         g.linearRampToValueAtTime(1, t0 + 0.02);
+        const cutAt = (T) => {
+          g.setValueAtTime(1, T - OUT);
+          g.linearRampToValueAtTime(0, T);
+        };
         if (move === "brake") {
           // A record brought to a stop: slower and lower until it stands still, quieter as it goes
           for (const s of a.sources) {
@@ -3470,6 +3705,132 @@ registerProcessor("dj-limiter", Limiter);
             s.playbackRate.linearRampToValueAtTime(0.03, end);
           }
           g.setValueAtTime(1, t0 + D * 0.45);
+          g.linearRampToValueAtTime(0, end);
+        } else if (move === "spin") {
+          // A record spun back: the last seconds played backwards, fast at first and slowing, as the hand
+          // lets go of it; gone by the line. (What it plays is those seconds turned round, made here.)
+          const sr = a.buffer.sampleRate;
+          const p0 = Math.round(positionAt(a, t0 + 0.02) * sr);
+          const n = Math.max(1, Math.min(p0, Math.round((2.4 * D + 0.6) * sr)));
+          const back = ctx.createBuffer(a.buffer.numberOfChannels, n, sr);
+          for (let c = 0; c < back.numberOfChannels; c++) {
+            const from = a.buffer.getChannelData(c);
+            const to = back.getChannelData(c);
+            for (let i = 0; i < n; i++) to[i] = from[p0 - 1 - i];
+          }
+          // (the record itself is let go of over the hundredth of a second after it is up, see above)
+          const tS = onSample(t0 + 0.02);
+          g.linearRampToValueAtTime(0, tS + 0.01);
+          const s = ctx.createBufferSource();
+          s.buffer = back;
+          const hp = ctx.createBiquadFilter();
+          hp.type = "highpass";
+          hp.frequency.value = 110;
+          const level = ctx.createGain();
+          level.gain.value = 0;
+          s.connect(hp).connect(level).connect(a.post);
+          a.fx.push(hp, level);
+          keep(a, s);
+          s.playbackRate.setValueAtTime(0.4, tS);
+          s.playbackRate.linearRampToValueAtTime(3.4, tS + Math.min(0.08, D * 0.2));
+          s.playbackRate.exponentialRampToValueAtTime(1.2, end);
+          level.gain.setValueAtTime(0, tS);
+          level.gain.linearRampToValueAtTime(0.9, tS + 0.012);
+          level.gain.setValueAtTime(0.9, t0 + D * 0.5);
+          level.gain.linearRampToValueAtTime(0, end);
+          s.start(tS);
+        } else if (move === "roll") {
+          // Its last beat, again and again: whole, then in halves, quarters, eighths, its bass going as they
+          // get shorter (the rest stays: it is a build), right up to the line; what is left of it there is
+          // the echo of the last cuts
+          roll(a, t0, beat, rollCuts(Math.round(D / beat)));
+          a.hp.frequency.setValueAtTime(HP_IDLE, t0 + D * 0.5);
+          a.hp.frequency.exponentialRampToValueAtTime(60, t0 + D * 0.5 + 0.05);
+          a.hp.frequency.exponentialRampToValueAtTime(220, end);
+          const echo = echoOf(a, 0.5 * beat, 0.42, 0.6);
+          sendBetween(echo.send, end - 0.5 * beat, end);
+          cutAt(end);
+          tail = echo.tail;
+        } else if (move === "gate") {
+          // Chopped on and off in time, twice a beat and then four times, its bass going meanwhile; the
+          // last chop leaves a gap before the line, and an echo of the chops rings over it
+          const steps = [];
+          for (let t = 0; t < D - 1e-3; t += t < D / 2 - 1e-3 ? beat / 2 : beat / 4) steps.push(t);
+          steps.forEach((at, k) => {
+            const len = (steps[k + 1] ?? D) - at;
+            const off = t0 + at + len * 0.5;
+            if (k) {
+              g.setValueAtTime(0, t0 + at - 0.004);
+              g.linearRampToValueAtTime(1, t0 + at);
+            }
+            g.setValueAtTime(1, off - 0.006);
+            g.linearRampToValueAtTime(0, off);
+          });
+          a.hp.frequency.setValueAtTime(HP_IDLE, t0);
+          a.hp.frequency.exponentialRampToValueAtTime(60, t0 + 0.05);
+          a.hp.frequency.exponentialRampToValueAtTime(350, end);
+          // (the echo is of the chops: taken after the fader)
+          const echo = echoOf(a, 0.75 * beat, 0.45, 0.6, a.fader);
+          sendBetween(echo.send, end - 2 * beat, end);
+          tail = echo.tail;
+        } else if (move === "echo" || move === "stutter") {
+          // Cut on a line, its last beat coming round again and again over the new track, fainter each time.
+          // (A stutter: that line is a beat or two before the new track's, and the new track's own first
+          // hit fills the last beat of them, tapped four times, before it lands.)
+          const T = move === "stutter" ? onSample(t0 + beat) : end;
+          const echo = echoOf(a, (beat > 0.6 ? 0.5 : 0.75) * beat);
+          sendBetween(echo.send, T - beat, T);
+          cutAt(T);
+          tail = T - end + echo.tail;
+          if (move === "stutter") {
+            const pB = plan.periodB || beat;
+            const tap = pB / 4;
+            const from = Math.max(0, plan.bStart - CUT_LEAD);
+            const lead = plan.bStart - from;
+            const gb = b.fader.gain;
+            for (let k = 0; k < 4; k++) {
+              const at = onSample(bStart - (4 - k) * tap);
+              const s = source(b, b.buffer);
+              s.start(at - lead, from);
+              s.stop(at + tap * 0.72);
+              s.until = at + tap * 0.72;
+              gb.setValueAtTime(0, at - lead - 0.001);
+              gb.linearRampToValueAtTime(0.85, at);
+              gb.setValueAtTime(0.85, at + tap * 0.7 - 0.006);
+              gb.linearRampToValueAtTime(0, at + tap * 0.7);
+            }
+            gb.setValueAtTime(0, bStart - lead - 0.001);
+            gb.linearRampToValueAtTime(1, bStart);
+            source(b, b.buffer).start(bStart - lead, from);
+            b.map = [{ t: bStart, pos: plan.bStart, rate: 1 }];
+            landed = true;
+          }
+        } else if (move === "wash") {
+          // Into a reverb: less and less of the track itself, more and more of the room it has been put
+          // in, which rings on over the new track when the track has gone
+          const verb = washOf(a);
+          verb.send.setValueAtTime(0, t0);
+          verb.send.setValueCurveAtTime(
+            curve((x) => Math.pow(x, 1.4)),
+            t0,
+            D - 0.02,
+          );
+          verb.send.linearRampToValueAtTime(0, end + 0.04);
+          a.hp.frequency.setValueAtTime(HP_IDLE, t0);
+          a.hp.frequency.exponentialRampToValueAtTime(40, t0 + Math.min(0.15, D * 0.06));
+          a.hp.frequency.exponentialRampToValueAtTime(260, end);
+          g.linearRampToValueAtTime(0.4, end - OUT);
+          g.linearRampToValueAtTime(0, end);
+          tail = verb.tail;
+        } else if (move === "muffle") {
+          // Filtered down and away: the top goes first, then the body, until only a thump is left, as if a
+          // door had shut on it; the new track lands with everything
+          a.lp.frequency.setValueAtTime(LP_OPEN, t0);
+          a.lp.frequency.exponentialRampToValueAtTime(190, end);
+          a.lp.Q.setValueAtTime(0.7, t0);
+          a.lp.Q.linearRampToValueAtTime(5, end);
+          g.linearRampToValueAtTime(0.85, t0 + D * 0.3);
+          g.setValueAtTime(0.85, end - OUT);
           g.linearRampToValueAtTime(0, end);
         } else {
           // Filtered up and away: the bass goes first, then the body, until only the top is left. The
@@ -3484,9 +3845,12 @@ registerProcessor("dj-limiter", Limiter);
           g.linearRampToValueAtTime(0, end);
         }
         stopSources(a, end);
-        const bStart = t0 + plan.bAt;
-        b.fader.gain.setValueAtTime(1, bStart);
-        play(b, bStart, plan.bStart);
+        // (the deck stays for as long as its echo or its reverb rings)
+        if (tail > 0) a.stopAt = end + tail;
+        if (!landed) {
+          b.fader.gain.setValueAtTime(1, bStart);
+          play(b, bStart, plan.bStart);
+        }
         return { swap: bStart, end, bStart, move };
       }
       fadeOutAt(a, t0, 0.04);
