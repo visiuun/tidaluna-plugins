@@ -2030,9 +2030,11 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
       const vertical = Math.abs(e.deltaY) >= Math.abs(e.deltaX);
       // A touchpad moves the page with the fingers (fingers up scrolls it down: deltaY > 0), and the slider goes with
       // them too: fingers up is louder, as the wheel turned up is (deltaY < 0). Which one it is: a wheel's notches come
-      // as whole 120ths in the older wheelDelta, a touchpad's movement doesn't (measured: -306, -747, -3...)
+      // as whole 120ths in the older wheelDelta, a touchpad's movement doesn't (measured: -306, -747, -3...). With the
+      // screen scaled the notches are scaled too (150 at 125 %), so a whole number of 120ths at either size is a wheel
       const legacy = Number((e as WheelEvent & { wheelDeltaY?: number; wheelDeltaX?: number })[vertical ? "wheelDeltaY" : "wheelDeltaX"]) || 0;
-      const touchpad = legacy !== 0 && legacy % 120 !== 0;
+      const notches = (d: number) => Math.abs(d / 120 - Math.round(d / 120)) < 0.02;
+      const touchpad = legacy !== 0 && !notches(legacy) && !notches(legacy / (window.devicePixelRatio || 1));
       const delta = (vertical ? e.deltaY : e.deltaX) * (touchpad ? -1 : 1);
       const notch = e.shiftKey ? 1 : 5;
       // (small steps are added up until they make a whole percent: one by one they would be rounded away)
