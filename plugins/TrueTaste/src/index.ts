@@ -2,7 +2,7 @@ import { safeInterval, safeTimeout } from "@luna/lib";
 import { stopRequests, tapHomeFeed } from "./api";
 import { settings } from "./config";
 import { flush, flushLog, loadAll, markDirty, state, writeLog } from "./db";
-import { discoveryDay, isRunning, runDiscovery, setLogger, setNotifier } from "./engine";
+import { bringUpToDate, discoveryDay, isRunning, runDiscovery, setLogger, setNotifier } from "./engine";
 import { mountFeedbackButtons } from "./buttons";
 import { playingOurPlaylist, startTracking } from "./history";
 import { engagement } from "./profile";
@@ -22,6 +22,8 @@ setNotifier((msg) => trace.msg.log(msg));
 const migrated = await migrateLegacyData().catch((err) => (writeLog(`Migration from the old data folder failed: ${err}`), false));
 if (migrated) writeLog("Moved your learned taste over from the old Daily Discovery data folder");
 await loadAll();
+// (data from older versions: the ranker refitted now, today's playlist made again soon)
+bringUpToDate();
 // Early builds downloaded an ONNX model (~50MB); the taste space is bundled now
 removeLegacyModels().catch(() => {});
 startTracking(unloads);
@@ -75,7 +77,10 @@ const check = () => {
   if (!settings.enabled || isRunning()) return;
   if (due()) return void runDiscovery("daily").catch(() => {});
   // Never swap the playlist out from under you while you're listening to it
-  const reason = playingOurPlaylist() ? null : adaptReason();
+  if (playingOurPlaylist()) return;
+  // An update changed how the playlist is made: today's is made again the new way (once it's made, this is cleared)
+  if (state.remake) return void runDiscovery(`made again: ${state.remake}`).catch(() => {});
+  const reason = adaptReason();
   if (!reason) return;
   state.lastAdaptAt = Date.now();
   markDirty("state");

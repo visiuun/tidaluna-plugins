@@ -7,7 +7,6 @@ export type PluginSettings = {
   exploration: number; // 0 = mostly artists you know, 100 = mostly brand new artists
   allowExplicit: boolean;
   excludeAI: boolean;
-  useLastfm: boolean;
   notify: boolean;
   bestQuality: boolean; // put each pick in the playlist in its best quality version (RealMAX's lookup when it's enabled)
 };
@@ -19,7 +18,6 @@ export const settings = await ReactiveStore.getPluginStorage<PluginSettings>("Tr
   exploration: 45,
   allowExplicit: true,
   excludeAI: true,
-  useLastfm: true,
   notify: true,
   bestQuality: true,
 });

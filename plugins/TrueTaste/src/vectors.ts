@@ -1,7 +1,7 @@
-// Where a track sits in the taste space: its artists' weighted tags (lead artist counts most) plus the
-// track's own TIDAL genres and tone tags, mixed by weight.
+// Where a track sits in the taste space: the genres TIDAL files it under (and its artists' songs under, see
+// genres.ts), each weighted by how much it says, plus its TIDAL tone tags, mixed by weight.
 import { tracks } from "./db";
-import { artistTagWeights } from "./profile";
+import { describeTrack, genreWeight } from "./genres";
 import { normalize, tagVector } from "./tagspace";
 
 const cache = new Map<string, Float32Array | null>();
@@ -14,15 +14,10 @@ export const trackVector = (id: string): Float32Array | null => {
   const t = tracks[id];
   if (!t) return null;
   const mix = new Map<string, number>();
-  const add = (tag: string, w: number) => mix.set(tag, (mix.get(tag) ?? 0) + w);
-  t.artists.forEach((a, i) => {
-    const share = i === 0 ? 1 : 0.35 / (t.artists.length - 1);
-    for (const [tag, w] of artistTagWeights(a.id)) add(tag, w * share);
-  });
-  const artistMass = [...mix.values()].reduce((s, w) => s + w, 0);
-  const own = [...new Set([...t.genres, ...t.tones].map((x) => x.toLowerCase()))].filter((x) => x !== "unknown");
-  // TIDAL's own genres are on nearly every track, so they carry real weight next to the artist's tags
-  for (const tag of own) add(tag, artistMass > 0 ? (0.45 * artistMass) / own.length : 1);
+  for (const [g, w] of describeTrack(t)) mix.set(g, w * genreWeight(g));
+  const mass = [...mix.values()].reduce((s, w) => s + w, 0);
+  const tones = [...new Set(t.tones.map((x) => x.toLowerCase()))].filter((x) => x !== "unknown");
+  for (const tone of tones) mix.set(tone, (mix.get(tone) ?? 0) + (mass > 0 ? (0.3 * mass) / tones.length : 1));
 
   let v: Float32Array | null = null;
   for (const [tag, w] of mix) {

@@ -3,13 +3,14 @@ import { Playlist, redux } from "@luna/lib";
 import * as api from "./api";
 import { gatherCandidates } from "./candidates";
 import { artists, flush, markDirty, state, tracks, writeLog } from "./db";
-import { blendSeeds, buildProfile, labelFor, titleKey, VERSION_RE, versionText, type Clocks, type Mix, type Profile } from "./profile";
-import { clusterSeeds, scoreCandidates, selectPlaylist, sequence, type Candidate } from "./rank";
+import { labelFor } from "./genres";
+import { blendSeeds, buildProfile, titleKey, VERSION_RE, versionText, type Clocks, type Mix, type Profile } from "./profile";
+import { clusterSeeds, hasOldPicks, migrateRecommendations, refit, remeasureOldPicks, scoreCandidates, selectPlaylist, sequence, SPACE, type Candidate } from "./rank";
 import { settings } from "./config";
 import { bestVersion, bestVersionSource } from "./quality";
 import type { State, Track } from "./types";
 import { dot, normalize, tagSpaceSize } from "./tagspace";
-import { trackVectors } from "./vectors";
+import { trackVector, trackVectors } from "./vectors";
 
 const DAY = 864e5;
 export const PLAYLIST_NAME = "Your Daily Discovery";
@@ -166,25 +167,6 @@ const ensureTracks = async (ids: string[]) => {
   markDirty("tracks", "artists");
 };
 
-const ensureArtistTags = async (artistIds: string[], cap: number) => {
-  if (!settings.useLastfm) return;
-  const stale = Date.now() - 90 * DAY;
-  const todo = [...new Set(artistIds)].filter((a) => artists[a]?.name && (!artists[a].tagsAt || artists[a].tagsAt! < stale)).slice(0, cap);
-  let done = 0;
-  for (const a of todo) {
-    const tags = await api.lastfmArtistTags(artists[a].name).catch((err) => {
-      if (api.isAbort(err)) throw err;
-      return null;
-    });
-    if (tags) {
-      artists[a].tags = tags.slice(0, 15);
-      artists[a].tagsAt = Date.now();
-    }
-    if (++done % 10 === 0) setStatus({ stage: `Learning what artists sound like (${done}/${todo.length})` });
-  }
-  if (todo.length) markDirty("artists");
-};
-
 // ------------------ FILTERS ------------------
 const keep = (t: Track, profile: Profile, blocks: api.Blocks, now: number) => {
   if (!t.available || blocks.tracks.has(t.id) || t.artists.some((a) => blocks.artists.has(a.id))) return "blocked/unavailable";
@@ -320,6 +302,22 @@ const driftMix = (base: Mix, drift: number): Mix => {
   return { slow: (listening * slow) / sum, fast: (listening * fast) / sum, now: (listening * now) / sum, lib: base.lib * (1 - 0.5 * drift) };
 };
 
+// ------------------ UPDATES ------------------
+/**
+ * After loading (or importing a backup): data from older versions brought up to how this one works. What the ranker
+ * learned is fitted again at once (picks measured on Last.fm's tags count only for what doesn't depend on them), and
+ * today's playlist is made again on TIDAL's genres, which measures those picks again too (see run)
+ */
+export const bringUpToDate = () => {
+  migrateRecommendations();
+  log(refit());
+  if (state.space !== SPACE) {
+    if (state.lastRun) state.remake ??= "TrueTaste now goes by TIDAL's genres, not Last.fm's tags";
+    else state.space = SPACE;
+  }
+  markDirty("state");
+};
+
 // ------------------ RUN ------------------
 let running: Promise<void> | null = null;
 export const isRunning = () => !!running;
@@ -359,10 +357,6 @@ const run = async (reason: string) => {
     await ensureTracks([...seedIds, ...negIds]);
     profile = buildProfile(now);
 
-    setStatus({ stage: "Learning what your artists sound like" });
-    const seedArtists = [...profile.artistAffinity.entries()].sort((a, b) => b[1] - a[1]).slice(0, 150).map(([a]) => a);
-    await ensureArtistTags(seedArtists, 150);
-
     setStatus({ stage: "Mapping your taste (local AI)" });
     const seedVecMap = trackVectors([...seedIds, ...negIds]);
 
@@ -372,10 +366,15 @@ const run = async (reason: string) => {
     let unclustered = seedIds.filter((id) => !seedVecMap.has(id) && profile.seeds.has(id)).map((id) => ({ id, w: profile.seeds.get(id)! }));
     await yieldToUi();
     let clusters = clusterSeeds(seedVecs);
+    // Named by the genres TIDAL files their songs under; two tastes aren't given the same first name if another fits
+    const named = new Set<string>();
     for (const c of clusters) {
-      const aw = new Map<string, number>();
-      for (const m of c.members) for (const a of tracks[m.id]?.artists.slice(0, 1) ?? []) aw.set(a.id, (aw.get(a.id) ?? 0) + m.w);
-      c.label = labelFor(aw) || [...aw.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([a]) => artists[a]?.name).join(" / ");
+      c.label = labelFor(new Map(c.members.map((m) => [m.id, m.w])), named);
+      if (!c.label) {
+        const aw = new Map<string, number>();
+        for (const m of c.members) for (const a of tracks[m.id]?.artists.slice(0, 1) ?? []) aw.set(a.id, (aw.get(a.id) ?? 0) + m.w);
+        c.label = [...aw.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([a]) => artists[a]?.name).join(" / ");
+      } else named.add(c.label.split(" / ")[0]);
     }
 
     // Has your taste moved lately? Two views: how your recent listening is spread over your tastes vs
@@ -422,7 +421,7 @@ const run = async (reason: string) => {
 
     // Retrieval
     setStatus({ stage: "Searching for music you haven't heard" });
-    const pool = await gatherCandidates(profile, clusters, unclustered, settings.useLastfm, log);
+    const pool = await gatherCandidates(profile, clusters, unclustered, log);
 
     // Cheap filters first, then metadata for the most connected candidates
     const byGraph = [...pool.entries()]
@@ -453,21 +452,27 @@ const run = async (reason: string) => {
     cands = [...byTitle.values()];
     log(`Filtered: ${cands.length} left (${Object.entries(rejected).map(([k, v]) => `${v} ${k}`).join(", ")})`);
 
-    // Two-stage ranking: a cheap pre-rank decides who gets the full treatment (Last.fm descriptions)
+    // Two-stage ranking: a cheap pre-rank decides who gets the full treatment
     const pre = (c: Candidate) => Math.log1p(c.graph) * (1 + 0.5 * Math.max(0, ...c.t.artists.map((a) => profile.artistAffinity.get(a.id) ?? 0))) * (c.sources.size > 1 ? 1.3 : 1);
     cands = cands.sort((a, b) => pre(b) - pre(a)).slice(0, 320);
-    setStatus({ stage: "Learning what new artists sound like" });
-    await ensureArtistTags(
-      cands.flatMap((c) => c.t.artists.map((a) => a.id)),
-      120,
-    );
     setStatus({ stage: "Ranking with your taste model" });
     const candVecs = trackVectors(cands.map((c) => c.t.id));
     for (const c of cands) c.vec = candVecs.get(c.t.id) ?? null;
     await yieldToUi();
 
     const explore = settings.exploration / 100;
-    scoreCandidates(cands, profile, seedVecs, negVecs, clusters, explore);
+    log(refit());
+    const ctx = scoreCandidates(cands, profile, seedVecs, negVecs, clusters, explore);
+    // Picks made while the taste space was built on Last.fm's tags: measured again on TIDAL's genres, the way today's
+    // candidates were, and the ranker fitted again on them
+    if (hasOldPicks()) {
+      setStatus({ stage: "Bringing what the ranker learned over to TIDAL's genres" });
+      await ensureTracks(Object.entries(state.recommended).filter(([, r]) => r.old && r.space !== SPACE).map(([id]) => id));
+      const n = remeasureOldPicks(ctx, trackVector);
+      log(`Measured ${n} earlier picks again on TIDAL's genres; ${refit()}`);
+      await yieldToUi();
+      scoreCandidates(cands, profile, seedVecs, negVecs, clusters, explore);
+    }
     // Discovery means new artists: only a few picks may come from artists already in your library
     const knownArtist = (t: Track) => t.artists.some((a) => (profile.artistFamiliarity.get(a.id) ?? 0) > 0);
     const isKnownArtist = (c: Candidate) => knownArtist(c.t);
@@ -490,9 +495,9 @@ const run = async (reason: string) => {
     // A swapped pick is noted under both ids: the one in the playlist is what you play (and what plays, skips and
     // 👍/👎 credit), the other must not come back as a "new" pick tomorrow
     for (const p of picks) {
-      state.recommended[p.t.id] = { at: now, x: p.x! };
+      state.recommended[p.t.id] = { at: now, x: p.x!, space: SPACE };
       const swap = swaps.get(p.t.id);
-      if (swap) state.recommended[swap] = { at: now, x: p.x! };
+      if (swap) state.recommended[swap] = { at: now, x: [...p.x!], space: SPACE };
     }
     const clusterCounts = clusters.map((_, k) => picks.filter((p) => p.cluster === k).length);
     state.lastRun = {
@@ -503,11 +508,13 @@ const run = async (reason: string) => {
       ms: Date.now() - t0,
       candidates: pool.size,
       requests: api.takeRequestCount(),
-      engine: `MiniLM tag space (${tagSpaceSize()} tags)`,
+      engine: `TIDAL genres in a MiniLM tag space (${tagSpaceSize()} tags)`,
       drift,
       listeningShare,
       newArtists,
     };
+    state.space = SPACE;
+    delete state.remake;
     markDirty("state");
     log(
       `Picks:\n${picks
@@ -515,7 +522,8 @@ const run = async (reason: string) => {
         .join("\n")}`,
     );
     log(`Done in ${Math.round((Date.now() - t0) / 1000)}s, ${state.lastRun.requests} requests; ${newArtists}/${picks.length} picks by artists new to you`);
-    if (settings.notify) notify(`${PLAYLIST_NAME} is ready: ${picks.length} new tracks`);
+    // (made again after an update: done quietly, it isn't news)
+    if (settings.notify && !/^made again/.test(reason)) notify(`${PLAYLIST_NAME} is ready: ${picks.length} new tracks`);
     setStatus({ running: false, stage: "Ready" });
   } catch (err) {
     if (api.isAbort(err)) {

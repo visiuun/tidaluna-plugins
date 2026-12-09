@@ -2,9 +2,7 @@
 // listening decays on three clocks: who you are (months), what you're into lately (weeks), and what you
 // can't stop playing right now (days). Your saved library (years of likes, old playlists) is a separate,
 // deliberately light signal: it mostly guards against recommending what you already have.
-import genreList from "file://../assets/genres.txt";
-import { artists, state, tracks } from "./db";
-import { normTag } from "./tagspace";
+import { state, tracks } from "./db";
 import type { Track } from "./types";
 
 const DAY = 864e5;
@@ -273,69 +271,4 @@ export const buildProfile = (now = Date.now()): Profile => {
     bpm: weightedStats(bpmPairs),
     versionTaste: { live: share(versionW.live), remix: share(versionW.remix), acoustic: share(versionW.acoustic), altered: share(versionW.altered) },
   };
-};
-
-// ------------------ DESCRIPTORS ------------------
-// Tags that say nothing about the sound
-const JUNK_TAG = /^(seen live|favou?rites?|favou?rite|love|loved|awesome|amazing|beautiful|best|my|good|cool|albums i own|spotify|under \d+|all|music|\d{2,4}s?|check out|owned|vinyl|cd)$/;
-
-const cleanTags = (artistId: string) => {
-  const info = artists[artistId];
-  const name = info?.name?.toLowerCase() ?? "";
-  return (info?.tags ?? []).filter((t) => t.count >= 5 && !JUNK_TAG.test(t.name) && t.name !== name && t.name.length < 30);
-};
-
-// Inverse document frequency over every artist we know: "rock" says little, "slowcore" says a lot
-let idfCache: { at: number; idf: Map<string, number>; n: number } | null = null;
-const idf = (tag: string) => {
-  if (!idfCache || Date.now() - idfCache.at > 60000) {
-    const df = new Map<string, number>();
-    let n = 0;
-    for (const id in artists) {
-      const tags = cleanTags(id);
-      if (!tags.length) continue;
-      n++;
-      for (const t of tags.slice(0, 10)) df.set(t.name, (df.get(t.name) ?? 0) + 1);
-    }
-    idfCache = { at: Date.now(), idf: df, n };
-  }
-  // Too few artists to know what's common yet: treat all tags alike
-  if (idfCache.n < 30) return 1;
-  return Math.log(1 + idfCache.n / (1 + (idfCache.idf.get(tag) ?? 0)));
-};
-
-/**
- * An artist's sound as weighted tags (Last.fm strength × distinctiveness). Each tag has its own vector in
- * the taste space and they're mixed with these weights, so specific tags aren't drowned out by generic ones.
- */
-export const artistTagWeights = (artistId: string): [string, number][] =>
-  cleanTags(artistId)
-    .slice(0, 10)
-    .map((t): [string, number] => [t.name, (t.count / 100) * idf(t.name)]);
-
-// Cluster names only use real genre names (MusicBrainz's curated list): "usa", "female vocalists" or
-// "seen live" are fine inside vectors but say nothing about a sound
-let genreNames: Set<string> | null = null;
-const isGenre = (tag: string) => (genreNames ??= new Set(genreList.split("\n").map(normTag))).has(normTag(tag));
-
-/** Top tags of a weighted set of artists, used to name taste clusters */
-export const labelFor = (artistWeights: Map<string, number>) => {
-  const score = new Map<string, number>();
-  const support = new Map<string, number>();
-  for (const [a, w] of artistWeights) {
-    const tags = (artists[a]?.tags ?? []).filter((t) => t.count >= 10 && isGenre(t.name));
-    // Distinctive tags make better names: "uk garage" over "electronic", never "canada"
-    tags.slice(0, 5).forEach((t, i) => {
-      score.set(t.name, (score.get(t.name) ?? 0) + w * (1 - i * 0.15) * idf(t.name));
-      support.set(t.name, (support.get(t.name) ?? 0) + 1);
-    });
-  }
-  // A name has to describe the group, not one artist's quirk
-  const minSupport = artistWeights.size >= 4 ? 2 : 1;
-  return [...score.entries()]
-    .filter(([t]) => (support.get(t) ?? 0) >= minSupport)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 2)
-    .map(([t]) => t)
-    .join(" / ");
 };

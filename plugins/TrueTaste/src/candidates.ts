@@ -1,7 +1,7 @@
 // Candidate retrieval: cast a wide net from several independent sources, each anchored on a different
 // part of your taste. Ranking happens later; here, recall matters more than precision.
 import * as api from "./api";
-import { artists, state, tracks } from "./db";
+import { state, tracks } from "./db";
 import type { Profile } from "./profile";
 import type { Cluster } from "./rank";
 
@@ -50,7 +50,7 @@ const safe = async <T>(p: Promise<T>, fallback: T, log: Log, what: string): Prom
   }
 };
 
-export const gatherCandidates = async (profile: Profile, clusters: Cluster[], unclustered: { id: string; w: number }[], useLastfm: boolean, log: Log) => {
+export const gatherCandidates = async (profile: Profile, clusters: Cluster[], unclustered: { id: string; w: number }[], log: Log) => {
   const pool: Pool = new Map();
   const now = Date.now();
 
@@ -109,38 +109,7 @@ export const gatherCandidates = async (profile: Profile, clusters: Cluster[], un
     ids.forEach((id, i) => addTo(pool, id, `simartist:${a}`, 0.8 * (score / maxNew) * rankDecay(i, 3)));
   }
 
-  // 5) Last.fm: a second, scrobble-based opinion. Similar artists and similar tracks, mapped onto TIDAL
-  if (useLastfm) {
-    const knownNames = new Set<string>();
-    for (const id of profile.known) for (const a of tracks[id]?.artists ?? []) knownNames.add(api.normName(a.name));
-    const lfmArtists = seedArtists
-      .slice(0, 6)
-      .map((a) => artists[a]?.name)
-      .filter((n): n is string => !!n);
-    const lfmNew = new Map<string, number>();
-    for (const name of lfmArtists) {
-      const similar = await safe(api.lastfmSimilarArtists(name, 25), [], log, `lastfm similar ${name}`);
-      for (const s of similar) if (!knownNames.has(api.normName(s.name))) lfmNew.set(s.name, Math.max(lfmNew.get(s.name) ?? 0, s.match));
-    }
-    for (const [name, match] of [...lfmNew.entries()].sort((a, b) => b[1] - a[1]).slice(0, 15)) {
-      const id = await safe(api.searchArtist(name), undefined, log, `search ${name}`);
-      if (!id) continue;
-      const ids = await safe(api.artistTopTracks(id, 5), [], log, `toptracks ${id}`);
-      ids.forEach((tid, i) => addTo(pool, tid, `lastfm-artist:${id}`, 0.7 * match * rankDecay(i, 3)));
-    }
-    for (const s of [...seeds].sort((a, b) => b.w - a.w).slice(0, 4)) {
-      const t = tracks[s.id];
-      if (!t?.artists[0]) continue;
-      const similar = await safe(api.lastfmSimilarTracks(t.artists[0].name, t.title, 15), [], log, `lastfm similar track ${t.title}`);
-      const fresh = similar.filter((x) => !knownNames.has(api.normName(x.artist))).slice(0, 6);
-      for (const x of fresh) {
-        const id = await safe(api.searchTrack(x.artist, x.title), undefined, log, `search ${x.title}`);
-        if (id) addTo(pool, id, `lastfm-track:${s.id}`, s.w * x.match);
-      }
-    }
-  }
-
-  // 6) TIDAL's own personal mixes: not thrown away, just re-ranked against your real taste
+  // 5) TIDAL's own personal mixes: not thrown away, just re-ranked against your real taste
   const mixes = await safe(api.myMixes(), [], log, "my mixes");
   for (const mix of mixes) {
     if (/VIDEO/.test(mix.mixType)) continue;

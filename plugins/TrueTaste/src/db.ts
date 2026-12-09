@@ -29,6 +29,8 @@ export const loadAll = async () => {
   state.events = state.events.filter((e) => e.ms >= 1500);
   tracks = parse(t, {});
   artists = parse(a, {});
+  // (Last.fm's artist tags from versions before 1.3.0: the sound now comes from TIDAL's genres)
+  for (const info of Object.values(artists)) if (info.tags || info.tagsAt) (delete info.tags, delete info.tagsAt);
 };
 
 // ------------------ BACKUP ------------------
@@ -71,7 +73,14 @@ const prune = () => {
   for (const [id, r] of Object.entries(state.recommended)) if (r.at < monthAgo) delete state.recommended[id];
   for (const [id, t] of Object.entries(state.seedsUsed)) if (t < monthAgo) delete state.seedsUsed[id];
   tracks = keepNewest(tracks, MAX_TRACKS, (t) => t.fetchedAt);
-  artists = keepNewest(artists, MAX_ARTISTS, (a) => a.tagsAt ?? 0);
+  if (Object.keys(artists).length > MAX_ARTISTS) {
+    // The artists of the tracks kept, then any others up to the limit
+    const keep: Record<string, ArtistInfo> = {};
+    for (const t of Object.values(tracks)) for (const a of t.artists) if (artists[a.id]) keep[a.id] = artists[a.id];
+    let n = Object.keys(keep).length;
+    for (const id in artists) if (!keep[id] && n < MAX_ARTISTS) (keep[id] = artists[id]), n++;
+    artists = keep;
+  }
 };
 
 // ------------------ SAVING ------------------

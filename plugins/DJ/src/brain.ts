@@ -14,7 +14,8 @@
 // Without TrueTaste none of that is known, and the DJ picks as it always has.
 import * as api from "../../TrueTaste/src/api";
 import { artists, loadAll, state, tracks } from "../../TrueTaste/src/db";
-import { buildProfile, labelFor, VERSION_RE, versionText, type Profile } from "../../TrueTaste/src/profile";
+import { labelFor } from "../../TrueTaste/src/genres";
+import { buildProfile, VERSION_RE, versionText, type Profile } from "../../TrueTaste/src/profile";
 import { clusterSeeds, scoreCandidates, type Candidate, type Cluster } from "../../TrueTaste/src/rank";
 import genreList from "file://../../TrueTaste/assets/genres.txt";
 import { dot, normalize, normTag, tagVector } from "../../TrueTaste/src/tagspace";
@@ -375,17 +376,11 @@ const load = async () => {
     .slice(0, 200)
     .map(([id, w]) => ({ w, v: vectorOf(id) }))
     .filter((p): p is { w: number; v: Float32Array } => !!p.v);
+  // Named by the genres TIDAL files their songs under (TrueTaste's names), no two tastes by the same one if another fits
+  const named = new Set<string>();
   for (const c of clusters) {
-    const aw = new Map<string, number>();
-    const genres = new Map<string, number>();
-    for (const m of c.members) {
-      const t = tracks[m.id];
-      const a = t?.artists[0]?.id;
-      if (a) aw.set(a, (aw.get(a) ?? 0) + m.w);
-      for (const g of t?.genres ?? []) genres.set(g, (genres.get(g) ?? 0) + m.w);
-    }
-    // Last.fm tags name a sound best; TIDAL's own genres are the fallback
-    c.label = labelFor(aw).split(" / ")[0] || [...genres.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]?.toLowerCase() || "";
+    c.label = labelFor(new Map(c.members.map((m) => [m.id, m.w])), named).split(" / ")[0];
+    if (c.label) named.add(c.label);
   }
   loadedAt = Date.now();
   if (trueTaste) {
@@ -1015,19 +1010,12 @@ export const anchorFromSegment = (seg: Segment): Anchor => {
 /**
  * What a set that continues a sound is called. The sound the session is staying with never changes, so
  * naming every set after it gave "More house" for hours. A set is named after what's actually in it: its
- * own sub-genre when the artists' tags say so, and when that's the same as last time, whatever else is
+ * own sub-genre when TIDAL's genres for its songs say so, and when that's the same as last time, whatever else is
  * true of it (its decade, that it's new to you, that it's faster or slower than the last one).
  */
 const nameSet = (list: Track[], anchor: Anchor, history: Segment[]) => {
-  const weights = new Map<string, number>();
-  const genres = new Map<string, number>();
-  for (const t of list) {
-    const artist = t.artists[0]?.id;
-    if (artist) weights.set(artist, (weights.get(artist) ?? 0) + 1);
-    for (const g of t.genres) genres.set(g, (genres.get(g) ?? 0) + 1);
-  }
-  const tags = labelFor(weights).split(" / ").filter(Boolean);
-  const sound = tags[0] || anchor.label || [...genres.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]?.toLowerCase() || "";
+  const tags = labelFor(new Map(list.map((t) => [t.id, 1]))).split(" / ").filter(Boolean);
+  const sound = tags[0] || anchor.label || "";
   if (!sound) return { title: "More like this", sound: undefined };
   const cap = (v: string) => v.charAt(0).toUpperCase() + v.slice(1);
   const second = tags[1] && tags[1] !== sound && !tags[1].includes(sound) && !sound.includes(tags[1]) ? tags[1] : undefined;

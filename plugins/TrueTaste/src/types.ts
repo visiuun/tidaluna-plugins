@@ -20,7 +20,8 @@ export type Track = {
 
 export type ArtistInfo = {
   name: string;
-  tags?: { name: string; count: number }[];
+  /** Last.fm tags kept by versions before 1.3.0: no longer read, dropped on load */
+  tags?: unknown;
   tagsAt?: number;
 };
 
@@ -42,6 +43,8 @@ export type Recommendation = {
   at: number;
   x: number[]; // feature vector at recommendation time, so outcomes can train the ranker
   learned?: 1;
+  space?: number; // the taste space x was measured in (rank.ts SPACE)
+  old?: 1; // measured in an older taste space: its taste-space features are unknown for training
 };
 
 export type State = {
@@ -60,6 +63,8 @@ export type State = {
   recentArtists: Record<string, number>; // artists/albums you recently played → estimated time
   feedback: Record<string, Feedback>; // 👍/👎 from the player bar
   lastAdaptAt?: number; // last early refresh because your taste moved
+  space?: number; // the taste space the data was last brought up to (rank.ts SPACE)
+  remake?: string; // a reason to make today's playlist again (after an update changed how it's made)
   favArtists: string[];
   historyTracks: Record<string, number>; // from TIDAL's history mixes → seen at
   // "My Most Listened" per month/year/all time: dated blocks of real, play-count-ranked listening

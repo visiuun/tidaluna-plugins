@@ -1,5 +1,5 @@
 // Ranking: taste clusters, a learned scoring model, calibrated + diverse selection, and flow ordering.
-import { markDirty, state } from "./db";
+import { markDirty, state, tracks } from "./db";
 import { dot, normalize } from "./tagspace";
 import { feelVector } from "./vectors";
 import { titleKey, type Profile } from "./profile";
@@ -8,10 +8,10 @@ import type { Track } from "./types";
 // ------------------ FEATURES ------------------
 export const FEATURES = [
   "bias",
-  "sem", // kNN similarity to what you love (embedding space)
+  "sem", // kNN similarity to what you love (taste space of TIDAL's genres)
   "cluster", // closeness to the centre of one of your taste clusters
   "neg", // closer to what you skip than to what you love
-  "graph", // collaborative support: how strongly TIDAL/Last.fm link it to your seeds
+  "graph", // collaborative support: how strongly TIDAL links it to your seeds
   "sources", // how many independent sources agree
   "artistAff", // you already like this artist
   "newArtist", // an artist you've never heard
@@ -20,13 +20,16 @@ export const FEATURES = [
   "bpmFit",
   "fresh", // recent release
   "tidalPick", // TIDAL's own discovery/new release mixes picked it too
-  "lastfm", // Last.fm listeners connect it to your taste
   "noVec", // no description available (lets the model learn how much to trust those)
   "feel", // mood, tempo and mode close to what you love (beyond genre)
 ] as const;
+/** The features measured in the taste space: on picks made before it was built on TIDAL's genres, they're unknown */
+const SEMANTIC = [1, 2, 3, 13, 14];
+/** Where the taste space comes from. Version 2: TIDAL's genres (before: Last.fm tags) */
+export const SPACE = 2;
 
-// Hand-tuned starting point; the online learner moves away from it as feedback comes in
-export const PRIOR = [-4.2, 2.3, 0.9, -2.5, 2.2, 0.8, 0.6, 0.4, -1.8, 0.7, 0.25, 0.35, 0.35, 0.35, -0.3, 1.4];
+// Hand-tuned starting point; training moves away from it as your reactions to the picks come in
+export const PRIOR = [-4.2, 2.3, 0.9, -2.5, 2.2, 0.8, 0.6, 0.4, -1.8, 0.7, 0.25, 0.35, 0.35, -0.3, 1.4];
 
 const sigmoid = (z: number) => 1 / (1 + Math.exp(-z));
 export const weights = () => (state.weights?.length === PRIOR.length ? state.weights : (state.weights = [...PRIOR]));
@@ -40,9 +43,30 @@ const logit = (x: number[], explore: number) => {
   return z + 1.6 * e * x[7] - 1.2 * e * x[6];
 };
 
-// ------------------ ONLINE LEARNING ------------------
-// Logistic regression, one SGD step per outcome, L2-pulled towards the prior so a handful of skips on a
-// bad day can't wreck it. Repeated plays of the same pick count up to 3 times.
+/**
+ * Picks recorded by older versions: their features had a Last.fm column (dropped), and their taste-space features
+ * were measured on Last.fm's tags, so they're marked as unknown (`old`) for training. Returns whether anything changed
+ */
+export const migrateRecommendations = () => {
+  let changed = false;
+  for (const rec of Object.values(state.recommended)) {
+    if (rec.x.length === PRIOR.length + 1) {
+      rec.x.splice(13, 1);
+      changed = true;
+    }
+    if (rec.space === undefined && !rec.old) {
+      rec.old = 1;
+      changed = true;
+    }
+  }
+  return changed;
+};
+
+// ------------------ TRAINING ------------------
+// Logistic regression on how each pick went with you, pulled towards the prior so a handful of reactions can't
+// wreck it. Between generations every reaction moves it one small step at once (learnFromOutcome); each generation
+// (and each start) fits it again on every pick you've reacted to (refit), so nothing depends on the order things
+// happened in, a pick played ten times doesn't count ten times, and a later 👍 or skip corrects what came before.
 const LR = 0.08;
 const L2 = 0.02;
 const seen = new Map<string, number>();
@@ -54,10 +78,122 @@ export const learnFromOutcome = (id: string, y: number, weight = 1) => {
   seen.set(id, n + 1);
   const w = weights();
   const p = sigmoid(rec.x.reduce((s, xi, i) => s + w[i] * xi, 0));
-  for (let i = 0; i < w.length; i++) w[i] -= LR * weight * ((p - y) * rec.x[i] + L2 * (w[i] - PRIOR[i]));
+  for (let i = 0; i < w.length; i++) {
+    if (rec.old && SEMANTIC.includes(i)) continue;
+    w[i] -= LR * weight * ((p - y) * rec.x[i] + L2 * (w[i] - PRIOR[i]));
+  }
   rec.learned = 1;
-  state.trainedExamples++;
   markDirty("state");
+};
+
+/** Same scale as profile.ts's engagement: how one listen went, -1 (gone at once) to 1 (heard to the end) */
+const listenScore = (ms: number, ratio: number) => {
+  if (ratio >= 0.85) return 1;
+  const s = ms / 1000;
+  if (s < 8) return -1;
+  if (s < 30) return -1 + ((s - 8) / 22) * 0.7;
+  return 0.1 + 0.9 * Math.min(1, Math.max(0, (ratio - 0.15) / 0.7));
+};
+
+type Row = { x: number[]; y: number; c: number; old: boolean };
+/** Every pick you've reacted to, with how it went (0-1) and how sure that is */
+export const trainingRows = (now = Date.now()): Row[] => {
+  // A pick can be played as another release of the same recording (its best version, or RealMAX's)
+  const byIsrc = new Map<string, string>();
+  for (const id in state.recommended) {
+    const isrc = tracks[id]?.isrc;
+    if (isrc) byIsrc.set(isrc, id);
+  }
+  const pickOf = (id: string) => (state.recommended[id] ? id : byIsrc.get(tracks[id]?.isrc ?? ""));
+  const evidence = new Map<string, { y: number; c: number }[]>();
+  const note = (id: string, y: number, c: number) => {
+    const pick = pickOf(id);
+    if (!pick) return;
+    const list = evidence.get(pick) ?? [];
+    list.push({ y, c });
+    evidence.set(pick, list);
+  };
+  const listens = new Map<string, number>();
+  for (const e of state.events) {
+    const pick = pickOf(e.id);
+    if (!pick || e.t < state.recommended[pick].at) continue;
+    // (the first three plays say how it went; after that it's simply a favourite, already counted)
+    const n = listens.get(pick) ?? 0;
+    if (n >= 3) continue;
+    listens.set(pick, n + 1);
+    const v = listenScore(e.ms, e.ratio);
+    note(e.id, (v + 1) / 2, v <= -0.9 ? 1.5 : 1);
+  }
+  for (const [id, f] of Object.entries(state.feedback ?? {})) {
+    const pick = pickOf(id);
+    if (pick && f.at >= state.recommended[pick].at) note(id, f.v > 0 ? 1 : 0, 3);
+  }
+  for (const [id, at] of Object.entries(state.likes)) {
+    const pick = pickOf(id);
+    if (pick && at > state.recommended[pick].at && (state.unlikes[id] ?? 0) < at) note(id, 1, 2.5);
+  }
+  const rows: Row[] = [];
+  for (const [pick, list] of evidence) {
+    const rec = state.recommended[pick];
+    if (rec.x.length !== PRIOR.length) continue;
+    const c = list.reduce((s, e) => s + e.c, 0);
+    const y = list.reduce((s, e) => s + e.y * e.c, 0) / c;
+    // Recent reactions say more about your taste now than old ones
+    const age = Math.max(0, now - rec.at) / 864e5;
+    rows.push({ x: rec.x, y, c: Math.min(5, c) * Math.pow(0.5, age / 120), old: !!rec.old });
+  }
+  return rows;
+};
+
+/** How well a set of weights puts the picks that went well above the ones that didn't (0.5: no better than chance) */
+const auc = (rows: Row[], w: number[], fill: number[]) => {
+  const score = (r: Row) => r.x.reduce((s, xi, i) => s + w[i] * (r.old && SEMANTIC.includes(i) ? fill[i] : xi), 0);
+  const good = rows.filter((r) => r.y > 0.5).map(score);
+  const bad = rows.filter((r) => r.y <= 0.5).map(score);
+  if (!good.length || !bad.length) return NaN;
+  let wins = 0;
+  for (const g of good) for (const b of bad) wins += g > b ? 1 : g === b ? 0.5 : 0;
+  return wins / (good.length * bad.length);
+};
+
+/**
+ * Fits the ranker again on every pick you've reacted to, from the prior (full-batch gradient descent, L2 towards the
+ * prior). The taste-space features of picks made before it was built on TIDAL's genres are unknown: those picks
+ * teach the other features, and the taste-space weights learn only from newer picks. Returns a line for the log
+ */
+export const refit = () => {
+  const rows = trainingRows();
+  state.trainedExamples = rows.length;
+  if (rows.length < 10) {
+    state.weights = [...PRIOR];
+    markDirty("state");
+    return `Ranker: ${rows.length} picks reacted to so far, using the starting weights`;
+  }
+  const dims = PRIOR.length;
+  // An unknown feature counts as the average of the known ones, and its weight isn't moved by that row
+  const fill = PRIOR.map((_, i) => {
+    const known = rows.filter((r) => !r.old);
+    return known.length ? known.reduce((s, r) => s + r.x[i], 0) / known.length : 0.5;
+  });
+  const C = rows.reduce((s, r) => s + r.c, 0);
+  const LAMBDA = 12; // the prior is worth about this many reactions per weight
+  const w = [...PRIOR];
+  for (let iter = 0; iter < 400; iter++) {
+    const grad = new Array<number>(dims).fill(0);
+    for (const r of rows) {
+      let z = 0;
+      for (let i = 0; i < dims; i++) z += w[i] * (r.old && SEMANTIC.includes(i) ? fill[i] : r.x[i]);
+      const err = (sigmoid(z) - r.y) * r.c;
+      for (let i = 0; i < dims; i++) if (!(r.old && SEMANTIC.includes(i))) grad[i] += err * r.x[i];
+    }
+    for (let i = 0; i < dims; i++) w[i] -= (0.5 * (grad[i] + LAMBDA * (w[i] - PRIOR[i]))) / (C + LAMBDA);
+  }
+  const before = auc(rows, PRIOR, fill);
+  const after = auc(rows, w, fill);
+  state.weights = w.map((x) => Math.round(x * 1e4) / 1e4);
+  markDirty("state");
+  const fresh = rows.filter((r) => !r.old).length;
+  return `Ranker refit on ${rows.length} picks you reacted to (${fresh} measured on TIDAL's genres): ranks them ${(after * 100).toFixed(0)}% right (the starting weights: ${(before * 100).toFixed(0)}%)`;
 };
 
 // ------------------ CLUSTERING ------------------
@@ -159,44 +295,61 @@ const gauss = (v: number | undefined, d: { mean: number; std: number } | null, m
   return Math.exp(-((v - d.mean) ** 2) / (2 * s * s));
 };
 
-export const scoreCandidates = (
-  cands: Candidate[],
-  profile: Profile,
-  seedVecs: { id: string; w: number; v: Float32Array }[],
-  negVecs: { w: number; v: Float32Array }[],
-  clusters: Cluster[],
-  explore: number,
-) => {
-  const now = Date.now();
-  const seedFeels = seedVecs.map((s) => ({ w: s.w, f: feelVector(s.id, s.v) })).filter((s): s is { w: number; f: Float32Array } => !!s.f);
-  const feelOf = (c: Candidate) => {
-    const f = feelVector(c.t.id, c.vec);
-    if (!f || !seedFeels.length) return NaN;
-    const sims = seedFeels.map((s) => ({ s: dot(s.f, f), w: s.w })).sort((a, b) => b.s - a.s).slice(0, 8);
-    return sims.reduce((t, x) => t + x.s * Math.sqrt(x.w), 0) / Math.max(1e-9, sims.reduce((t, x) => t + Math.sqrt(x.w), 0));
-  };
-  const feels = cands.map(feelOf);
-  const feelS = percentileScaler(feels);
-  const raw = cands.map((c) => {
-    if (!c.vec) return { sem: NaN, cl: NaN, neg: NaN, cluster: -1 };
-    // kNN: mean of the 5 closest loved tracks, weighted by how much you love them
-    const sims = seedVecs.map((s) => ({ s: dot(s.v, c.vec!), w: s.w }));
-    sims.sort((a, b) => b.s - a.s);
-    const top = sims.slice(0, 5);
-    const sem = top.reduce((s, x) => s + x.s * Math.sqrt(x.w), 0) / Math.max(1e-9, top.reduce((s, x) => s + Math.sqrt(x.w), 0));
-    let cl = -Infinity;
-    let cluster = -1;
-    clusters.forEach((k, i) => {
-      const s = dot(k.centroid, c.vec!);
-      if (s > cl) (cl = s), (cluster = i);
-    });
-    const negs = negVecs.map((n) => dot(n.v, c.vec!) * Math.sqrt(n.w)).sort((a, b) => b - a);
-    // (negative weights are ≤ 1, so a weak skip signal can't outweigh a strong match)
-    const neg = negs.length ? negs.slice(0, 3).reduce((a, b) => a + b, 0) / Math.min(3, negs.length) : NaN;
-    return { sem, cl, neg, cluster };
+type Seed = { id: string; w: number; v: Float32Array };
+type Raw = { sem: number; cl: number; neg: number; cluster: number; feel: number };
+/** What a track is compared against in the taste space, and how each measure is scaled (from one set of candidates) */
+export type TasteContext = {
+  seedVecs: Seed[];
+  negVecs: { w: number; v: Float32Array }[];
+  clusters: Cluster[];
+  seedFeels: { id: string; w: number; f: Float32Array }[];
+  scale: { sem: (v: number) => number; cl: (v: number) => number; feel: (v: number) => number };
+};
+
+/** How close a track is to what you love and to what you skip. `skip`: loved tracks to leave out of the comparison */
+const measure = (id: string, vec: Float32Array | null, ctx: Omit<TasteContext, "scale">, skip?: (seedId: string) => boolean): Raw => {
+  if (!vec) return { sem: NaN, cl: NaN, neg: NaN, cluster: -1, feel: NaN };
+  // kNN: mean of the 5 closest loved tracks, weighted by how much you love them
+  const sims = ctx.seedVecs.filter((s) => !skip?.(s.id)).map((s) => ({ s: dot(s.v, vec), w: s.w }));
+  sims.sort((a, b) => b.s - a.s);
+  const top = sims.slice(0, 5);
+  const sem = top.length ? top.reduce((s, x) => s + x.s * Math.sqrt(x.w), 0) / Math.max(1e-9, top.reduce((s, x) => s + Math.sqrt(x.w), 0)) : NaN;
+  let cl = -Infinity;
+  let cluster = -1;
+  ctx.clusters.forEach((k, i) => {
+    const s = dot(k.centroid, vec);
+    if (s > cl) (cl = s), (cluster = i);
   });
-  const semS = percentileScaler(raw.map((r) => r.sem));
-  const clS = percentileScaler(raw.map((r) => r.cl));
+  const negs = ctx.negVecs.map((n) => dot(n.v, vec) * Math.sqrt(n.w)).sort((a, b) => b - a);
+  // (negative weights are ≤ 1, so a weak skip signal can't outweigh a strong match)
+  const neg = negs.length ? negs.slice(0, 3).reduce((a, b) => a + b, 0) / Math.min(3, negs.length) : NaN;
+  let feel = NaN;
+  const f = feelVector(id, vec);
+  const feels = ctx.seedFeels.filter((s) => !skip?.(s.id));
+  if (f && feels.length) {
+    const fs = feels.map((s) => ({ s: dot(s.f, f), w: s.w })).sort((a, b) => b.s - a.s).slice(0, 8);
+    feel = fs.reduce((t, x) => t + x.s * Math.sqrt(x.w), 0) / Math.max(1e-9, fs.reduce((t, x) => t + Math.sqrt(x.w), 0));
+  }
+  return { sem, cl: Number.isFinite(cl) ? cl : NaN, neg, cluster, feel };
+};
+
+/** The taste-space features, in their places in the feature vector (see SEMANTIC) */
+const semanticFeatures = (r: Raw, hasVec: boolean, scale: TasteContext["scale"]) => ({
+  1: Number.isNaN(r.sem) ? 0 : scale.sem(r.sem),
+  2: Number.isNaN(r.cl) ? 0 : scale.cl(r.cl),
+  // Only counts when a track resembles your skips more than your favourites
+  3: Number.isNaN(r.neg) || Number.isNaN(r.sem) ? 0 : Math.max(0, Math.min(1, (r.neg - r.sem + 0.05) / 0.25)),
+  13: hasVec ? 0 : 1,
+  14: Number.isNaN(r.feel) ? 0 : scale.feel(r.feel),
+});
+const round = (v: number) => Math.round(v * 1000) / 1000;
+
+export const scoreCandidates = (cands: Candidate[], profile: Profile, seedVecs: Seed[], negVecs: { w: number; v: Float32Array }[], clusters: Cluster[], explore: number): TasteContext => {
+  const now = Date.now();
+  const seedFeels = seedVecs.map((s) => ({ id: s.id, w: s.w, f: feelVector(s.id, s.v) })).filter((s): s is { id: string; w: number; f: Float32Array } => !!s.f);
+  const base = { seedVecs, negVecs, clusters, seedFeels };
+  const raw = cands.map((c) => measure(c.t.id, c.vec, base));
+  const scale = { sem: percentileScaler(raw.map((r) => r.sem)), cl: percentileScaler(raw.map((r) => r.cl)), feel: percentileScaler(raw.map((r) => r.feel)) };
   const gMax = Math.log1p(Math.max(1e-9, ...cands.map((c) => c.graph)));
 
   cands.forEach((c, i) => {
@@ -206,12 +359,12 @@ export const scoreCandidates = (
     const rel = Date.parse(t.album?.releaseDate ?? "");
     const age = Number.isFinite(rel) ? now - rel : Infinity;
     const has = (re: RegExp) => [...c.sources].some((s) => re.test(s));
+    const sem = semanticFeatures(r, !!c.vec, scale);
     c.x = [
       1,
-      Number.isNaN(r.sem) ? 0 : semS(r.sem),
-      Number.isNaN(r.cl) ? 0 : clS(r.cl),
-      // Only counts when a track resembles your skips more than your favourites
-      Number.isNaN(r.neg) ? 0 : Math.max(0, Math.min(1, (r.neg - r.sem + 0.05) / 0.25)),
+      sem[1],
+      sem[2],
+      sem[3],
       Math.log1p(c.graph) / gMax,
       Math.min(1, new Set([...c.sources].map((s) => s.split(":")[0])).size / 4),
       Math.max(...t.artists.map((a) => profile.artistAffinity.get(a.id) ?? 0), 0),
@@ -221,15 +374,46 @@ export const scoreCandidates = (
       gauss(t.bpm, profile.bpm, 10),
       age < 180 * 864e5 ? 1 : age < 730 * 864e5 ? 0.5 : 0,
       has(/^tidal-(dd|newrel)/) ? 1 : 0,
-      has(/^lastfm/) ? 1 : 0,
-      c.vec ? 0 : 1,
-      Number.isNaN(feels[i]) ? 0 : feelS(feels[i]),
-    ].map((v) => Math.round(v * 1000) / 1000);
+      sem[13],
+      sem[14],
+    ].map(round);
     c.score = sigmoid(logit(c.x, explore));
     c.cluster = r.cluster;
   });
-  return cands;
+  return { ...base, scale };
 };
+
+/**
+ * Measures the taste-space features of picks made before the taste space was built on TIDAL's genres again, on
+ * TIDAL's genres, the way today's candidates are measured. The pick itself and every song by its artists are left
+ * out of what it's compared with (after you loved it, it and its artist became part of what you love: that would
+ * be the answer, not the question). The rest of what was recorded when it was picked stays as it was.
+ * Returns how many were measured
+ */
+export const remeasureOldPicks = (ctx: TasteContext, vectorOf: (id: string) => Float32Array | null) => {
+  let done = 0;
+  for (const [id, rec] of Object.entries(state.recommended)) {
+    if (!rec.old || rec.space === SPACE || rec.x.length !== PRIOR.length) continue;
+    const t = tracks[id];
+    // (no details to be had: its taste-space features stay unknown, and it isn't tried again)
+    if (!t) {
+      rec.space = SPACE;
+      continue;
+    }
+    const own = new Set(t.artists.map((a) => a.id));
+    const skip = (seedId: string) => seedId === id || (tracks[seedId]?.artists ?? []).some((a) => own.has(a.id));
+    const vec = vectorOf(id);
+    const sem = semanticFeatures(measure(id, vec, ctx, skip), !!vec, ctx.scale);
+    for (const i of SEMANTIC) rec.x[i] = round(sem[i as keyof typeof sem]);
+    rec.space = SPACE;
+    delete rec.old;
+    done++;
+  }
+  if (done) markDirty("state");
+  return done;
+};
+
+export const hasOldPicks = () => Object.values(state.recommended).some((r) => r.old && r.space !== SPACE);
 
 // ------------------ SELECTION ------------------
 // Calibrated: every taste cluster gets a share of the playlist (tempered, so minority tastes aren't

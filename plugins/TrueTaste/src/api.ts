@@ -6,9 +6,6 @@ import type { Track } from "./types";
 
 const V1 = "https://desktop.tidal.com/v1/";
 const V2 = "https://openapi.tidal.com/v2/";
-const LASTFM = "https://ws.audioscrobbler.com/2.0/";
-// Same public key the TidalGenres plugin uses
-const LASTFM_KEY = "b25b959554ed76058ac220b7b2e0a026";
 
 const session = () => redux.store.getState().session;
 export const userId = () => session().userId;
@@ -413,20 +410,11 @@ export const blocks = async (): Promise<Blocks> => {
   return { tracks: ids(/track/i), artists: ids(/artist/i) };
 };
 
-// ------------------ SEARCH (to map Last.fm results onto TIDAL) ------------------
+// ------------------ SEARCH ------------------
 export const searchArtist = async (name: string) => {
   const res = await v1<{ items?: { id: number; name: string }[] }>("search/artists", { query: name, limit: 5 });
   const norm = normName(name);
   return res?.items?.find((a) => normName(a.name) === norm)?.id?.toString();
-};
-
-export const searchTrack = async (artist: string, title: string) => {
-  const res = await v1<{ items?: (V1Track & { title: string })[] }>("search/tracks", { query: `${artist} ${title}`, limit: 5 });
-  const na = normName(artist);
-  const nt = normName(title);
-  return res?.items
-    ?.find((t) => t.streamReady !== false && normName(t.title).startsWith(nt) && t.artists?.some((a) => normName(a.name) === na))
-    ?.id?.toString();
 };
 
 export const normName = (s: string) =>
@@ -437,33 +425,6 @@ export const normName = (s: string) =>
     .replace(/\(.*?\)|\[.*?\]/g, "")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
-
-// ------------------ LAST.FM ------------------
-// Folksonomy tags ("dream pop", "post-punk", "melancholic"...) are the richest free description of an
-// artist's sound; the bundled tag embeddings turn them into a taste space. Similar artists/tracks come
-// from Last.fm's scrobble-based collaborative filtering, a second opinion next to TIDAL's own.
-const lastfm = async <T>(params: Record<string, string | number>) =>
-  getJson<T>(`${LASTFM}?${qs({ ...params, api_key: LASTFM_KEY, format: "json", autocorrect: 1 })}`, { auth: false });
-
-export const lastfmArtistTags = async (artist: string) => {
-  const res = await lastfm<{ toptags?: { tag?: { name: string; count: number }[] } }>({ method: "artist.gettoptags", artist });
-  return (res?.toptags?.tag ?? []).map((t) => ({ name: t.name.toLowerCase().trim(), count: Number(t.count) || 0 }));
-};
-
-export const lastfmSimilarArtists = async (artist: string, limit = 20) => {
-  const res = await lastfm<{ similarartists?: { artist?: { name: string; match: string }[] } }>({ method: "artist.getsimilar", artist, limit });
-  return (res?.similarartists?.artist ?? []).map((a) => ({ name: a.name, match: Number(a.match) || 0 }));
-};
-
-export const lastfmSimilarTracks = async (artist: string, track: string, limit = 15) => {
-  const res = await lastfm<{ similartracks?: { track?: { name: string; match: number; artist: { name: string } }[] } }>({
-    method: "track.getsimilar",
-    artist,
-    track,
-    limit,
-  });
-  return (res?.similartracks?.track ?? []).map((t) => ({ artist: t.artist.name, title: t.name, match: Number(t.match) || 0 }));
-};
 
 // ------------------ PLAYLIST WRITES ------------------
 export const playlistExists = async (id: string) => !!(await v2(`playlists/${id}`));

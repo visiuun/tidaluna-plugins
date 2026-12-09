@@ -3,7 +3,7 @@ import { LunaButtonSetting, LunaNumberSetting, LunaSettings, LunaSwitchSetting }
 import React from "react";
 import { settings, type PluginSettings } from "./config";
 import { exportData, flush, importData, markDirty, resetAll, state } from "./db";
-import { getStatus, onStatus, runDiscovery } from "./engine";
+import { bringUpToDate, getStatus, onStatus, runDiscovery } from "./engine";
 import { clearProfile, getDataDir, openBackup, saveBackup } from "./store.native";
 
 export { settings };
@@ -89,7 +89,7 @@ export const Settings = () => {
     settings[key] = val;
     setSwitches({ ...settings });
   };
-  const toggle = (key: "enabled" | "allowExplicit" | "excludeAI" | "useLastfm" | "notify" | "bestQuality", desc: string, title: string) => (
+  const toggle = (key: "enabled" | "allowExplicit" | "excludeAI" | "notify" | "bestQuality", desc: string, title: string) => (
     <LunaSwitchSetting
       title={title}
       desc={desc}
@@ -150,12 +150,11 @@ export const Settings = () => {
         "Put each pick in the playlist in its best quality version on TIDAL (another release of the same recording in Max or HiRes, when there is one). Uses RealMAX when it's enabled, so its kept and never used versions apply, and Luna's own lookup otherwise",
         "Best quality versions",
       )}
-      {toggle("useLastfm", "Use Last.fm tags and listener data to understand artists' sound (only artist/track names are sent)", "Use Last.fm")}
       {toggle("notify", "Show a notification when a new playlist is ready", "Notify")}
 
       <LunaButtonSetting
         title="Reset learned taste"
-        desc={`Forget tracked listens, the trained ranker and cached artist descriptions. Your TIDAL library is untouched. Data folder: ${dir}`}
+        desc={`Forget tracked listens, the trained ranker and cached track details. Your TIDAL library is untouched. Data folder: ${dir}`}
         loading={busy}
         disabled={running}
         onClick={async () => {
@@ -203,6 +202,7 @@ export const Settings = () => {
             const json = await openBackup();
             if (!json) return setBackup({});
             const imported = importData(json);
+            bringUpToDate();
             for (const key of Object.keys(settings) as (keyof PluginSettings)[]) {
               if (key in imported && typeof imported[key] === typeof settings[key]) (settings as any)[key] = imported[key];
             }
