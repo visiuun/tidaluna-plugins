@@ -2028,14 +2028,10 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
       // (a notch of the wheel is 5 %, 1 % with Shift held; a touchpad's small steps add up to the same. With Shift
       // the browser may turn the wheel sideways, so whichever way it moved counts)
       const vertical = Math.abs(e.deltaY) >= Math.abs(e.deltaX);
-      // A touchpad moves the page with the fingers (fingers up scrolls it down: deltaY > 0), and the slider goes with
-      // them too: fingers up is louder, as the wheel turned up is (deltaY < 0). Which one it is: a wheel's notches come
-      // as whole 120ths in the older wheelDelta, a touchpad's movement doesn't (measured: -306, -747, -3...). With the
-      // screen scaled the notches are scaled too (150 at 125 %), so a whole number of 120ths at either size is a wheel
-      const legacy = Number((e as WheelEvent & { wheelDeltaY?: number; wheelDeltaX?: number })[vertical ? "wheelDeltaY" : "wheelDeltaX"]) || 0;
-      const notches = (d: number) => Math.abs(d / 120 - Math.round(d / 120)) < 0.02;
-      const touchpad = legacy !== 0 && !notches(legacy) && !notches(legacy / (window.devicePixelRatio || 1));
-      const delta = (vertical ? e.deltaY : e.deltaX) * (touchpad ? -1 : 1);
+      // Scrolling up is louder, as on every other slider (deltaY < 0), whatever does the scrolling: telling a touchpad
+      // from a wheel by its numbers (to turn the touchpad the other way) took some wheels for touchpads and turned them
+      // the wrong way, and a touchpad already scrolls the way Windows is set to
+      const delta = vertical ? e.deltaY : e.deltaX;
       const notch = e.shiftKey ? 1 : 5;
       // (small steps are added up until they make a whole percent: one by one they would be rounded away)
       wheelLeft += Math.abs(delta) >= 50 ? notch * Math.sign(-delta) : (-delta / 50) * notch;
