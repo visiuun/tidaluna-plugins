@@ -1764,8 +1764,14 @@ registerProcessor("dj-limiter", Limiter);
       }
       return n ? sum / n : 0;
     };
-    const BUILDS = [16, 8];
-    const RIDE = 8;
+    // (a build of eight bars is over in a quarter of a minute: where the playing song's singer keeps going and the
+    // notes of the two still go together, it runs on for twenty-four or thirty-two, and the singer rides on over the
+    // other song's drop for up to sixteen more)
+    const BUILDS = [32, 24, 16, 8];
+    const RIDES = [16, 8];
+    /** The bars kept around a landing: this many before it (the longest build), and this many after (the longest ride) */
+    const BEFORE = 32;
+    const AFTER = 16;
     const TAIL = 45; // seconds of B that are left for it alone after it has landed
     const HORIZON = A.horizon || 100;
 
@@ -1814,7 +1820,7 @@ registerProcessor("dj-limiter", Limiter);
     // lines: the bar lines eight bars on (four, at a pinch) from where the section they are in started
     const landsA = [];
     const firstLand = A.from + 8 * barA - 1e-3;
-    const lastLand = Math.min(A.last - 2 * barA, A.from + 16 * barA + HORIZON);
+    const lastLand = Math.min(A.last - 2 * barA, A.from + BEFORE * barA + HORIZON);
     const starts = (A.sections || []).filter((s) => s.bar >= 0).map((s) => onBeatA(s.t));
     for (const s of A.sections || []) {
       const t = onBeatA(s.t);
@@ -1851,8 +1857,10 @@ registerProcessor("dj-limiter", Limiter);
       return known >= 0.5 * (t1 - t0) ? sung / known : undefined;
     };
 
-    // The 24 bars around a landing: 16 before it (the build is the last 8 or 16 of those) and 8 after
-    const around = (p, t, barLen) => barsOf(p, t - 16 * barLen, barLen, 24);
+    // The bars around a landing: BEFORE before it (the build is the last 8 to 32 of those) and AFTER after it. Bar
+    // L is the landing's; the 24 from L - 16 to L + 8 are the ones the key is judged on, whatever the build
+    const around = (p, t, barLen) => barsOf(p, t - BEFORE * barLen, barLen, BEFORE + AFTER);
+    const L = BEFORE;
     /** How alike the notes of bars from..to of the two are (-1 to 1), B heard k semitones higher: which notes they are made of, whatever the order */
     const na = new Float64Array(12);
     const nb = new Float64Array(12);
@@ -1942,6 +1950,19 @@ registerProcessor("dj-limiter", Limiter);
     // out of nothing is worth most, and landing it on A's own drop is what makes the two one song); a
     // singer in A's build, where that is known; and the sooner the better.
     const KIND_A = { drop: 0.22, section: 0.12, phrase: 0.05, half: -0.08 };
+    const lengthOf = (land, n, sung) => {
+      let v = 0;
+      for (let k = n; k > 8; k -= 8) {
+        if (sung !== undefined && sung < 0.15) {
+          v += 0.02;
+          continue;
+        }
+        const s = sungA(land - k * barA, land - (k - 8) * barA);
+        // (not known yet: no reason to make it longer)
+        v += s === undefined ? 0 : s >= 0.4 ? 0.03 : -0.08;
+      }
+      return v;
+    };
     const KIND_B = { drop: 0.1, section: 0.06, body: 0.05, phrase: 0 };
     const windowsA = new Map();
     const windowsB = new Map();
@@ -1963,18 +1984,24 @@ registerProcessor("dj-limiter", Limiter);
             (lb.kind === "drop" ? 0.012 * Math.min(18, lb.lift) : 0) +
             0.04 * lb.under +
             (sung === undefined ? 0 : sung >= 0.5 ? 0.2 : sung >= 0.25 ? 0.05 : -0.1) +
-            (n === 16 ? (sung === undefined || sung >= 0.5 ? 0.03 : -0.05) : 0) -
+            // (longer is better, where the singer is there for it: a mashup is heard for as long as its build lasts.
+            // Each eight bars it starts earlier than the last eight counts for it where this song's singer sings in
+            // them, and against it where it rests: a long build whose first half has no singer is that long of one
+            // band on its own. Where this song has no singer at all there, it is the other song's singer that is
+            // heard, over this song's band, and that one is listened for elsewhere)
+            lengthOf(la.t, n, sung) -
             // (the sooner the better: a mashup you asked for is waited for from the moment you asked, so there
             // every bar of waiting for the build to start counts for a lot, and a drop a minute away loses to a
-            // phrase line now; one the DJ plays of its own accord can wait for the better line)
-            (A.hurry ? (0.25 * Math.max(0, la.t - n * barA - A.from)) / (8 * barA) : (0.05 * (la.t - firstLand)) / (8 * barA)) -
+            // phrase line now; one the DJ plays of its own accord can wait for the better line. A build longer than
+            // sixteen bars is not counted as starting sooner for it: it is longer for being good, see lengthOf)
+            (A.hurry ? (0.25 * Math.max(0, la.t - Math.min(n, 16) * barA - A.from)) / (8 * barA) : (0.05 * (la.t - firstLand)) / (8 * barA)) -
             (0.01 * lb.t) / 60;
           for (const way of ways) {
-            const build = sameNotes(WA, WB, 16 - n, 16, way.k);
-            const wide = sameNotes(WA, WB, 0, 24, way.k);
+            const build = sameNotes(WA, WB, L - n, L, way.k);
+            const wide = sameNotes(WA, WB, L - 16, L + 8, way.k);
             const notes = 0.5 * build + 0.5 * wide;
-            const s1 = half(WA, WB, 16 - n, 24, way.k, true);
-            const s2 = half(WA, WB, 16 - n, 24, way.k, false);
+            const s1 = half(WA, WB, L - n, L + 8, way.k, true);
+            const s2 = half(WA, WB, L - n, L + 8, way.k, false);
             const fit = (s1 + s2) / 2;
             const score = notes + 0.4 * fit + place - 0.03 * Math.abs(way.k) - 3 * Math.abs(way.joins) - 0.004 * Math.max(0, Math.abs(way.off) - 3) - (way.voice ? 0.01 + 0.0002 * Math.abs(way.voice) : 0);
             const seen = byWay.get(way);
@@ -1992,8 +2019,8 @@ registerProcessor("dj-limiter", Limiter);
     const others = [];
     const elsewhere = [];
     for (let k = 1; k < 12; k++) {
-      others.push((half(WA, WB, 16 - n, 24, way.k + k, true) + half(WA, WB, 16 - n, 24, way.k + k, false)) / 2);
-      elsewhere.push(0.5 * sameNotes(WA, WB, 16 - n, 16, way.k + k) + 0.5 * sameNotes(WA, WB, 0, 24, way.k + k));
+      others.push((half(WA, WB, L - n, L + 8, way.k + k, true) + half(WA, WB, L - n, L + 8, way.k + k, false)) / 2);
+      elsewhere.push(0.5 * sameNotes(WA, WB, L - n, L, way.k + k) + 0.5 * sameNotes(WA, WB, L - 16, L + 8, way.k + k));
     }
     others.sort((x, y) => x - y);
     elsewhere.sort((x, y) => y - x);
@@ -2002,14 +2029,22 @@ registerProcessor("dj-limiter", Limiter);
 
     // Whether A's singer can ride on over B's drop for eight bars more: both have that much left, and the
     // notes of the two go together there as well
-    const rideNotes = sameNotes(WA, WB, 16, 24, way.k);
-    const ride = A.last - la.t >= (RIDE + 2) * barA && B.last - lb.t >= TAIL + RIDE * barB && rideNotes >= 0.5 ? RIDE : 0;
+    let rideNotes = sameNotes(WA, WB, L, L + 8, way.k);
+    let ride = 0;
+    for (const r of RIDES) {
+      const notesR = sameNotes(WA, WB, L, L + r, way.k);
+      if (A.last - la.t >= (r + 2) * barA && B.last - lb.t >= TAIL + r * barB && notesR >= 0.5) {
+        ride = r;
+        rideNotes = notesR;
+        break;
+      }
+    }
 
     // Drums on drums, where both have them
     let rhythm = 0;
     {
       let count = 0;
-      for (let x = 16 - n; x < 24; x++) {
+      for (let x = L - n; x < L + 8; x++) {
         if (!WA[x].real || !WB[x].real || presence(WA[x].eb, full.ab) < 0.5 || presence(WB[x].eb, full.bb) < 0.5) continue;
         rhythm += 0.5 * stepFit(WA[x].kick, WB[x].kick) + 0.5 * stepFit(WA[x].snap, WB[x].snap);
         count++;
@@ -2074,7 +2109,7 @@ registerProcessor("dj-limiter", Limiter);
       notesBuild: best.build,
       notesElsewhere: elsewhere[0],
       // (how much of each song's notes are outside the other's scale: B's, then A's)
-      outside: outsideOf(WA, WB, 0, 24, way.k),
+      outside: outsideOf(WA, WB, L - 16, L + 8, way.k),
       // (in how many of the places looked at the two songs' drums could be read against each other)
       locked: [onKicks ? places.length : lags.length, places.length],
       onKicks,
@@ -3484,11 +3519,22 @@ registerProcessor("dj-limiter", Limiter);
             // there, the other song isn't, and its pieces are in place for it
             const h = heard(T);
             // (whether or not it sang in the last of the build: a chorus that starts on the line starts over the drop)
-            riding = rideBars > 0 && now.band === "b" && h.ha.known >= 3 && h.sa && !(both && h.sb) && coverOf(feedA, (f) => f - zeroA, T) >= T + 0.6 * rideBars * bar;
+            // Where the other song's singer comes in on the line as well, it is held out for as long as this one rides
+            // on (its voice is taken out of it that far: see countB in session.ts), and comes in as this one leaves.
+            // (It used to be the end of the mashup there and then: the singer the build was made of, gone, as it was
+            // going best.)
+            const holdB = both && h.sb;
+            riding =
+              rideBars > 0 &&
+              now.band === "b" &&
+              h.ha.known >= 3 &&
+              h.sa &&
+              coverOf(feedA, (f) => f - zeroA, T) >= T + 0.6 * rideBars * bar &&
+              (!holdB || coverOf(feedB, (f) => f - first + startB, T) >= T + rideBars * bar);
             if (riding) {
               const lift = liftOf(h.ha.level, ta, tb);
-              go(T, { ...WHOLE_B, fb: UNDER_A_RIDE, va: lift, ha: VOICE_FROM }, QUICK, false, true);
-              said.push(`B lands; ${rideBars} bars A's voice over B's drop`);
+              go(T, { ...WHOLE_B, ...(holdB ? { vb: 0, wb: 0 } : {}), fb: UNDER_A_RIDE, va: lift, ha: VOICE_FROM }, QUICK, false, true);
+              said.push(`B lands; ${rideBars} bars A's voice over B's drop${holdB ? " (B's singer held out)" : ""}`);
               tell(T, Tlast, { ...WHOLE_B, va: lift }, "A's voice over B's drop", h);
             } else {
               if (now.va > 0) echoOut(T);

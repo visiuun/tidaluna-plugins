@@ -350,7 +350,7 @@ const PIECE_SLACK = 1.1;
 /**
  * How long it is from a mashup being set to the soonest its build can start (bars of `bar` seconds): the other song
  * brought to this one's tempo, two pieces of its voice to hear whether it sings, and then a head start for the pieces of
- * a build of sixteen bars, the line it lands on and eight more (both songs' pieces: two for every piece of time that
+ * a build of up to thirty-two bars, the line it lands on and up to sixteen more (both songs' pieces: two for every piece of time that
  * plays) that is just enough for them to be made before each is heard. Where the separator is faster than the music
  * (a graphics card: under a second for 5.6 s of both songs), that is the first pieces and one in hand: ten seconds or so
  * in all. Where it is slower (a processor), the head start grows to cover the whole of it: most of a minute.
@@ -360,7 +360,7 @@ const PIECE_SLACK = 1.1;
 const mashLead = (bar: number) => {
   const per = pieceSeconds * PIECE_SLACK;
   const span = STEM_PIECE / 44100;
-  const n = Math.ceil(((25 * bar + 1) * 44100) / STEM_PIECE) + 2;
+  const n = Math.ceil(((49 * bar + 1) * 44100) / STEM_PIECE) + 2;
   // (piece k of each song is needed (k - 1) pieces of time after the start, and is made after 2k pieces of work)
   const behind = Math.max(2 * per, 2 * n * per - (n - 1) * span);
   return 6 + 2 * per + behind + 2 * per;
