@@ -1695,7 +1695,8 @@ registerProcessor("dj-limiter", Limiter);
    *   A, B: { period, bar0 (a bar line), phrase, body, from, last, sections: where the track changes (see
    *         dsp.js) } (positions in seconds: `from` is where the build may start in A at the soonest, `last`
    *         where each track's music ends); A.stems: the name its voice is kept under as far as it has been
-   *         taken out (see stemIn), for knowing where it sings; A.horizon: how far ahead it may land (seconds)
+   *         taken out (see stemIn), for knowing where it sings; A.horizon: how far ahead it may land (seconds);
+   *         A.hurry: it was asked for, and is waited for: the sooner it starts the better, by a lot
    *   free: the second track was asked for by name: it is taken further in tempo and pitch to fit
    *   exact: the drums are lined up to the fraction of a millisecond (takes a few seconds; for the pair
    *         that is going to be played)
@@ -1963,7 +1964,10 @@ registerProcessor("dj-limiter", Limiter);
             0.04 * lb.under +
             (sung === undefined ? 0 : sung >= 0.5 ? 0.2 : sung >= 0.25 ? 0.05 : -0.1) +
             (n === 16 ? (sung === undefined || sung >= 0.5 ? 0.03 : -0.05) : 0) -
-            (0.05 * (la.t - firstLand)) / (8 * barA) -
+            // (the sooner the better: a mashup you asked for is waited for from the moment you asked, so there
+            // every bar of waiting for the build to start counts for a lot, and a drop a minute away loses to a
+            // phrase line now; one the DJ plays of its own accord can wait for the better line)
+            (A.hurry ? (0.25 * Math.max(0, la.t - n * barA - A.from)) / (8 * barA) : (0.05 * (la.t - firstLand)) / (8 * barA)) -
             (0.01 * lb.t) / 60;
           for (const way of ways) {
             const build = sameNotes(WA, WB, 16 - n, 16, way.k);

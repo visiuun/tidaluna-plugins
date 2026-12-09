@@ -17,6 +17,7 @@ import {
   markPlayed,
   markSession,
   mashupCandidates,
+  warmMashup,
   nextSegment,
   request as brainRequest,
   sessionCount,
@@ -348,11 +349,22 @@ let piecesTimed = 4;
 const PIECE_SLACK = 1.1;
 /**
  * How long it is from a mashup being set to the soonest its build can start (bars of `bar` seconds): the other song
- * brought to this one's tempo, two pieces of its voice to hear whether it sings, and the pieces of a build of sixteen
- * bars, the line it lands on and eight more, one after the other at the pace the separator has been going at. On a
- * graphics card that is ten seconds or so; on a processor, most of a minute.
+ * brought to this one's tempo, two pieces of its voice to hear whether it sings, and then a head start for the pieces of
+ * a build of sixteen bars, the line it lands on and eight more (both songs' pieces: two for every piece of time that
+ * plays) that is just enough for them to be made before each is heard. Where the separator is faster than the music
+ * (a graphics card: under a second for 5.6 s of both songs), that is the first pieces and one in hand: ten seconds or so
+ * in all. Where it is slower (a processor), the head start grows to cover the whole of it: most of a minute.
+ * (It used to wait for every piece to be made one after the other before the build could start: twenty seconds
+ * and more of waiting on a graphics card, for pieces that would have been made in time while it played.)
  */
-const mashLead = (bar: number) => 6 + 2 * pieceSeconds * PIECE_SLACK + (Math.ceil(((25 * bar + 1) * 44100) / STEM_PIECE) + 2) * pieceSeconds * PIECE_SLACK;
+const mashLead = (bar: number) => {
+  const per = pieceSeconds * PIECE_SLACK;
+  const span = STEM_PIECE / 44100;
+  const n = Math.ceil(((25 * bar + 1) * 44100) / STEM_PIECE) + 2;
+  // (piece k of each song is needed (k - 1) pieces of time after the start, and is made after 2k pieces of work)
+  const behind = Math.max(2 * per, 2 * n * per - (n - 1) * span);
+  return 6 + 2 * per + behind + 2 * per;
+};
 const describeFit = (f: MashFit) =>
   f.ok
     ? `lands on its ${f.at.a === "half" ? "half phrase" : f.at.a} at ${f.landA.toFixed(1)}s with the other's ${f.at.b} at ${f.landB.toFixed(1)}s (bass up ${f.at.lift} dB${f.at.sung === undefined ? "" : `; ${Math.round(f.at.sung * 100)}% of its build sung`}), a build of ${f.bars1} bars${f.bars2 ? ` and ${f.bars2} to ride on` : ""}, same notes ${f.notes.toFixed(2)} (the build alone ${f.notesBuild.toFixed(2)}; any other key at best ${f.notesElsewhere.toFixed(2)}; outside the other's scale ${f.outside.map((v) => v.toFixed(2)).join("/")}), on each other's bass ${f.fit.toFixed(2)} (${f.halves.map((v) => v.toFixed(2)).join("/")}; other keys' middle ${f.median.toFixed(2)}, beats ${f.beaten} of 11), drums ${f.rhythm.toFixed(2)} (${f.onKicks ? "both grids on their kicks" : `read in ${f.locked[0]} of ${f.locked[1]} places`}), ${f.tempo.map((v) => v.toFixed(2)).join(" vs ")} BPM, tuned ${f.tuning.join(" vs ")} cents (clarity ${f.clarity.join("/")}), ${f.semitones} semitones${f.voice ? ` (the singer alone, ${f.voice} cents)` : ""}, joins ${(f.joins * 100).toFixed(1)}%, off ${f.off.toFixed(0)} cents${f.onKicks ? "" : `, drum lags ${f.lags.join("/") || "none"} ms`}, took ${f.ms?.join(" + ") ?? "?"} ms`
@@ -1434,6 +1446,12 @@ class Session {
     if (previous) previous.item.ready = undefined;
     setStatus({ phase: "playing", segment: p.item.segment.title, busy: undefined });
     log(`Now playing: ${p.item.track.artists[0]?.name} - ${p.item.track.title} [${p.item.segment.title}]`);
+    // (what a mashup of it would be looked for among is gathered while it plays, once it is in: asking for one then
+    // starts with the audio, not with a quarter of a minute of asking TIDAL. The one it came from is picked, see picked)
+    if (!this.follow) {
+      const forItem = p.item;
+      setTimeout(() => !this.stopped && this.current?.item === forItem && warmMashup(picked(forItem)), 12000);
+    }
     if (this.opening) {
       this.opening = false;
       const ids = [p.item.track.id, ...this.items.map((x) => x.track.id)];
@@ -1874,8 +1892,10 @@ class Session {
       const pre = 4 * beat;
       const ease = 2 * beat;
       // (how far ahead it may land: a mashup you asked for is wanted soon; one the DJ plays of its own accord can wait for the better line)
-      const horizon = auto ? 110 : 80;
-      const sideA = (from: number): MashSide => ({ period: gridA.period, bar0: gridA.bar0, phrase: gridA.phrase, body: a.introEnd, from, last: endA, sections: a.sections ?? [], kick: gridA.kick, stems: A.name, horizon });
+      // (a mashup you asked for has its build start within about forty seconds of the soonest it can, and the
+      // sooner the better: see `hurry` in mashMatch. It used to wait a minute and more for the playing song's own drop)
+      const horizon = auto ? 110 : 40;
+      const sideA = (from: number): MashSide => ({ period: gridA.period, bar0: gridA.bar0, phrase: gridA.phrase, body: a.introEnd, from, last: endA, sections: a.sections ?? [], kick: gridA.kick, stems: A.name, horizon, hurry: !auto });
       // (The other song is left with its own ending to play, not joined so late that it is nearly over)
       // (...and with its beat read at double or half time where that is what brings it within reach of
       // this one's: a voice at 87 over drum and bass at 174. Its bars are then half or twice as long,

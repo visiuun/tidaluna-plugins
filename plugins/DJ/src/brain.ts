@@ -1195,18 +1195,45 @@ const mashMove = (t: Track, bpm: number, keys: MusicKey[]): (MashMove & { keyed:
  * (It used to take only songs within 1% of the tempo and in the very same key: of a hundred songs
  * around a pop song, that left two, one, or none.)
  */
+/**
+ * The songs TIDAL plays next to `a` (and next to the three closest to it), with their details read: what a mashup of
+ * it is looked for among. Asking TIDAL for all that takes a quarter of a minute, so it is done while the song plays
+ * (see warmMashup), not when a mashup is asked for. The last few songs' are kept.
+ */
+const pools = new Map<string, Promise<Map<string, number>>>();
+const poolFor = (a: Track) => {
+  let job = pools.get(a.id);
+  if (job) return job;
+  job = (async () => {
+    const pool = new Map<string, number>();
+    const add = (id: string, w: number) => id !== a.id && pool.set(id, Math.max(pool.get(id) ?? 0, w));
+    const [similar, radio] = await Promise.all([api.similarTracks(a.id).catch(() => [] as string[]), api.trackMixItems(a.id).catch(() => [] as string[])]);
+    similar.forEach((id, i) => add(id, 1 / (1 + i / 20)));
+    radio.forEach((id, i) => add(id, 0.9 / (1 + i / 40)));
+    // ...and one step further out: what is played next to the three closest to it
+    const further = await Promise.all(similar.slice(0, 3).map((id) => api.similarTracks(id).catch(() => [] as string[])));
+    for (const list of further) list.forEach((id, i) => add(id, 0.6 / (1 + i / 20)));
+    await ensureTracks([...pool.keys()]);
+    return pool;
+  })();
+  pools.set(a.id, job);
+  // (one that failed is asked for again next time)
+  job.catch(() => pools.get(a.id) === job && pools.delete(a.id));
+  while (pools.size > 6) pools.delete(pools.keys().next().value!);
+  return job;
+};
+/** Gets what a mashup of `a` is looked for among ready ahead, so that asking for one starts with the audio (see poolFor) */
+export const warmMashup = (a: Track) => {
+  void initBrain()
+    .then(() => poolFor(a))
+    .catch(() => {});
+};
+
 export const mashupCandidates = async (a: Track, bpm: number, keys: MusicKey[]): Promise<Track[]> => {
   await initBrain();
   const p = profile!;
-  const pool = new Map<string, number>();
+  const pool = new Map(await poolFor(a));
   const add = (id: string, w: number) => id !== a.id && pool.set(id, Math.max(pool.get(id) ?? 0, w));
-  const [similar, radio] = await Promise.all([api.similarTracks(a.id).catch(() => [] as string[]), api.trackMixItems(a.id).catch(() => [] as string[])]);
-  similar.forEach((id, i) => add(id, 1 / (1 + i / 20)));
-  radio.forEach((id, i) => add(id, 0.9 / (1 + i / 40)));
-  // ...and one step further out: what is played next to the three closest to it
-  const further = await Promise.all(similar.slice(0, 3).map((id) => api.similarTracks(id).catch(() => [] as string[])));
-  for (const list of further) list.forEach((id, i) => add(id, 0.6 / (1 + i / 20)));
-  await ensureTracks([...pool.keys()]);
   // Your own music that can be brought to this tempo, as far as its details are known
   const va = vectorOf(a.id);
   if (va) {

@@ -32,6 +32,8 @@ export type MashSide = {
   /** The playing song: the name its voice is kept under as far as it has been taken out, and how far ahead the mashup may land (seconds) */
   stems?: string;
   horizon?: number;
+  /** ...and whether it was asked for (and is being waited for): then the sooner its build starts the better, by a lot */
+  hurry?: boolean;
   /** (a track read at double or half time) */
   every?: number;
 };

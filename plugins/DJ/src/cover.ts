@@ -712,8 +712,14 @@ export const mountCoverFx = (unloads: Set<LunaUnload>) => {
     if (settings.coverFx === false && !stageImg) return;
     void begin(tr);
   });
-  // (one that is under way when the window goes out of sight is let go of)
-  const onHidden = () => document.hidden && abort();
+  // (one that is under way when the window goes out of sight is let go of, and taken up again where it is when the
+  // window comes back: a mashup lasts a minute and more, and it used to stay one cover for the rest of it after the
+  // window had been behind another for a moment, or when it was out of sight as the mashup was set)
+  const onHidden = () => {
+    if (document.hidden) return abort();
+    const tr = getStatus().transition;
+    if (tr && (!run || run.leaving) && mixerClock() < tr.end && (settings.coverFx !== false || stageImg)) void begin(tr);
+  };
   document.addEventListener("visibilitychange", onHidden);
   unloads.add(() => {
     document.removeEventListener("visibilitychange", onHidden);

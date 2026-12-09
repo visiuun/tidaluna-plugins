@@ -398,7 +398,12 @@ const mixed = (tr: Live, t: number) =>
     ? 0
     : t >= tr.end
       ? 1
-      : t < tr.swap
+      : // (a mashup: the two half and half for as long as both play, over to the new one as it lands, as cover.ts draws it)
+        tr.kind === "mashup" && tr.mid !== undefined && tr.mid > tr.start
+        ? t < tr.mid
+          ? 0.5 * smooth(clamp((t - tr.start) / 1.5))
+          : 0.5 + 0.5 * smooth(clamp((t - tr.mid) / Math.max(0.1, Math.min(1.6, tr.end - tr.mid))))
+        : t < tr.swap
         ? 0.5 * smooth(clamp((t - tr.start) / Math.max(0.1, tr.swap - tr.start)))
         : 0.5 + 0.5 * smooth(clamp((t - tr.swap) / Math.max(0.1, tr.end - tr.swap)));
 
