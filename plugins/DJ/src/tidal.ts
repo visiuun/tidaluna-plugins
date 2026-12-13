@@ -261,7 +261,8 @@ export class TidalLink {
     if (!player) throw new Error("Couldn't find TIDAL's player");
     silence(player);
     this.active = true;
-    this.posTimer = setInterval(() => this.notePosition(), 20);
+    // (fifty looks a second are for the lyrics' sake: not while the window can't be seen, where a look per tick of the session does)
+    this.posTimer = setInterval(() => document.hidden || this.notePosition(), 20);
     window.__visiuunDjRelease = () => this.release();
     const { redux } = lib();
     const pq = state().playQueue;
