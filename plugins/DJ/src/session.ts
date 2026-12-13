@@ -234,6 +234,17 @@ type Prep = { forId: string; fromId: string; plan?: Plan; stretchKey?: string; w
 const TICK_MS = 200;
 /** How far TIDAL's own position (and with it the lyrics) may be from the sound before it is put right, seconds */
 const SYNC_SLACK = 0.11;
+/** ...and while TIDAL's window can't be seen (nobody is reading lyrics or looking at the progress bar): only roughly */
+const SYNC_SLACK_UNSEEN = 1.5;
+/**
+ * The soonest TIDAL is moved again after having been moved, ms, and the longest that grows to. Moving it stalls
+ * its player for an instant (it stops, fills up again and starts), and how long that takes varies, the more so
+ * while something else keeps the computer busy (a game): then TIDAL landed outside the tenth of a second every
+ * time, and was moved again every three seconds for as long as the song lasted. So every move doubles the wait
+ * for the next one, and it goes back to the shortest once TIDAL has stayed in place for ten seconds.
+ */
+const SEEK_WAIT_MS = 2500;
+const SEEK_WAIT_MAX_MS = 60000;
 /**
  * Whether two tracks make a mashup worth hearing, from what was measured (see mashMatch in mixer.page.js),
  * and how good a one. A song the DJ picks itself has to pass on both counts:
@@ -450,6 +461,9 @@ class Session {
   private seekCheckAt = 0;
   private seekLead = 0.15;
   private offCount = 0;
+  private inPlaceCount = 0;
+  private seekWait = SEEK_WAIT_MS;
+  private wasUnseen = false;
   private justMoved = false;
   private pausedAt = 0;
   private talkUntil = 0;
@@ -1492,14 +1506,29 @@ class Session {
         this.seekCheckAt = 0;
         if (Math.abs(off) < 1.5) this.seekLead = Math.max(0, Math.min(1.2, this.seekLead - off * 0.7));
       }
-      this.offCount = Math.abs(off) > SYNC_SLACK ? this.offCount + 1 : 0;
+      const unseen = document.hidden;
+      const slack = unseen ? SYNC_SLACK_UNSEEN : SYNC_SLACK;
+      // (the window is back: put right at once, whatever was held back while nobody was looking)
+      if (this.wasUnseen && !unseen) {
+        this.seekWait = SEEK_WAIT_MS;
+        this.nextSeekAt = 0;
+      }
+      this.wasUnseen = unseen;
+      this.offCount = Math.abs(off) > slack ? this.offCount + 1 : 0;
+      // (in place for ten seconds: the next correction is not held back)
+      this.inPlaceCount = Math.abs(off) > slack ? 0 : this.inPlaceCount + 1;
+      if (this.inPlaceCount * TICK_MS >= 10000) this.seekWait = SEEK_WAIT_MS;
       // Right after TIDAL has been moved to a new track it starts from zero while the mixer is already
       // well into it: line it up at once instead of waiting to be sure
-      if (this.justMoved && Math.abs(off) > SYNC_SLACK) this.offCount = 3;
+      if (this.justMoved && Math.abs(off) > slack) {
+        this.offCount = 3;
+        this.seekWait = SEEK_WAIT_MS;
+      }
       this.justMoved = false;
       if (this.link.playing && this.offCount >= 3 && Date.now() > this.nextSeekAt && heard > 0.3 && heard < dur - 3) {
         this.offCount = 0;
-        this.nextSeekAt = Date.now() + 2500;
+        this.nextSeekAt = Date.now() + this.seekWait;
+        this.seekWait = Math.min(SEEK_WAIT_MAX_MS, this.seekWait * 2);
         this.seekCheckAt = Date.now() + 1200;
         this.link.seek(heard + this.seekLead);
       }

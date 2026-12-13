@@ -120,6 +120,11 @@ const pump = async () => {
     worker?.postMessage({ type: "cancel", id: running.jobId });
   }
   if (running) return;
+  // Nothing is listened to while TIDAL's window can't be seen (minimised; with the Optimizer plugin, also behind a
+  // game or another window): there are no glows to draw then, and every track is a second download of it and some
+  // three seconds of a processor core, song after song, for nobody. The one playing is listened to when the window
+  // is back (the half-second look below sees to it), and the glows are there a few seconds later.
+  if (document.hidden) return;
   const pick = [cur, nxt].map((id) => id && entries.get(id)).find((e) => e && e.status === "queued");
   if (!pick) return;
   const entry = (running = pick);
@@ -244,6 +249,7 @@ document.body.appendChild(canvas);
 unloads.add(() => canvas.remove());
 let topSignature = "";
 const raise = () => {
+  if (document.hidden) return;
   if (!canvas.isConnected) document.body.appendChild(canvas);
   try {
     const others: Element[] = [];

@@ -25,6 +25,14 @@ const HIDDEN_AFTER = 60000;
 const HIDDEN_GAP = 10 * 60000;
 /** Out of sight, memory is handed back again this often: what TIDAL has taken back meanwhile and left lying */
 const TRIM_EVERY = 10 * 60000;
+/**
+ * ...but never sooner than this after the last time, however often TIDAL goes out of sight meanwhile. It used to
+ * be done a minute into every time the window was covered: with a game in front and a look at TIDAL between
+ * rounds that was nineteen times in a hundred minutes, each of them a program started and half a gigabyte put
+ * aside by Windows, which TIDAL had taken back within a few minutes (the log of such an evening: 1261 MB before,
+ * 753 after, 1403 before the next). That is work for the disk and the processor while the game wants both.
+ */
+const TRIM_GAP = 30 * 60000;
 /** Not twice within this: a page that is full again straight after a reload is not helped by another */
 const RELOAD_GAP = 10 * 60000;
 const IDLE_MS = 2 * 60000;
@@ -135,7 +143,9 @@ export const check = async () => {
 let canTrim: boolean | undefined;
 let asking: Promise<boolean> | undefined;
 /** Hands the memory TIDAL isn't using back to Windows now. `why`: for the record */
+let lastTrim = 0;
 export const trim = async (why: string) => {
+  lastTrim = Date.now();
   const r = await handBack();
   status.trimmed = { at: Date.now(), before: r.before, after: r.after };
   log(`Memory handed back to Windows (${why}): ${r.before} MB in memory before, ${r.after} MB after, ${r.processes} processes asked`);
@@ -156,7 +166,7 @@ export const seenChanged = (hidden: boolean) => {
   if (!hidden) askInSight();
   if (!hidden || unloaded) return;
   const handOver = () => {
-    if (unloaded || !unseen || !settings.handBack || canTrim !== true) return;
+    if (unloaded || !unseen || !settings.handBack || canTrim !== true || Date.now() - lastTrim < TRIM_GAP) return;
     trim("TIDAL was out of sight").catch((err) => log(`Memory couldn't be handed back: ${String((err as Error)?.message ?? err)}`));
   };
   hiddenTimer = setTimeout(async () => {
