@@ -553,6 +553,8 @@ const went = (reason: string) => {
 
 const BEAT_MS = 5000;
 const MISSES = 6;
+/** After this many beats missed the page is asked itself whether it is there, at every beat (see watchPage) */
+const ASK_AFTER = 3;
 /** The page saying it is alive (see watchPage): every few seconds, from a timer of its own */
 export const beat = async () => {
   shelf().missed = 0;
@@ -562,7 +564,11 @@ export const beat = async () => {
  * Watches TIDAL's page from here: its process ending, a reload, and (with `unfreeze`) a page that has
  * frozen. TIDAL only writes that last one down, and Chromium only notices it when the page is clicked.
  * So the page says it is alive every five seconds (see beat): one that has said nothing for half a
- * minute is ended, which has TIDAL bring a fresh one, the way it does after a crash. Not while the
+ * minute is ended, which has TIDAL bring a fresh one, the way it does after a crash. Silence alone is
+ * not enough: while the window is out of sight and nothing plays, Chromium runs a page's timers only once
+ * a minute, and a page that is well goes quiet for longer than that limit. So a page that has gone quiet
+ * is asked from here, with a question that needs no timer to be answered, and any answer counts as a
+ * beat; a page that is frozen gives none, in sight or not. Not while the
  * developer tools are open (a page stopped at a breakpoint is not frozen), and not after the page has
  * changed until the plugin in the new one asks for it again: a page whose plugin never loaded says
  * nothing either.
@@ -599,12 +605,23 @@ export const watchPage = async (unfreeze: boolean) => {
   page.once("destroyed", stopBeat);
   stopBeat();
   s.missed = 0;
+  let asking = false;
+  const ask = () => {
+    if (asking) return;
+    asking = true;
+    // (a refusal is an answer too: only silence says the page is frozen)
+    const answered = () => {
+      asking = false;
+      shelf().missed = 0;
+    };
+    page.executeJavaScript("1").then(answered, answered);
+  };
   s.hang = setInterval(() => {
     const now = shelf();
     try {
       if (page.isDestroyed()) return stopBeat();
       if (!now.unfreeze || page.isDevToolsOpened() || page.isLoading()) return void (now.missed = 0);
-      if (++now.missed < MISSES) return;
+      if (++now.missed < MISSES) return void (now.missed >= ASK_AFTER && ask());
       stopBeat();
       went("hang");
       page.forcefullyCrashRenderer();
