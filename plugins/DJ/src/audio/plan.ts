@@ -11,7 +11,7 @@ export type MashWay = "voice" | "carry" | "layer";
  *   roll: its last beat repeated, in halves, then quarters, then eighths
  *   gate: chopped on and off in time       echo: cut on the line, its last beat ringing on over the new track
  *   wash: into a reverb that rings on      stutter: no longer picked (it sounded bad); kept so older plans still read
- *   hook: its singer's word struck on the beat, then the line it starts sung with no band under it, and the new track lands on
+ *   hook: its singer sung with no band under them for the last beats, and the new track lands on
  *         the end of that line. Takes the voice taken out of the track (see planHook): never picked by the planner itself
  */
 export type Move = "sweep" | "brake" | "muffle" | "roll" | "echo" | "spin" | "wash" | "gate" | "stutter" | "hook";
@@ -82,7 +82,7 @@ export type Plan = {
   stemsA?: string;
   stemsB?: string;
   /** ...which come in pieces of `seg` samples: piece i of a track is from its sample base + i * seg, and pieces from..to are the ones the mashup plays */
-  /** A mashup: its singer is played with, as DJs do (a word struck on the beat before the line, the singer alone up to it, the hook over the drop): see HOOKS in mixer.page.js */
+  /** A mashup: its singer is played with, as DJs do (the singer alone up to the line, then riding on over the other band): see HOOKS in mixer.page.js */
   hook?: boolean;
   stems?: { seg: number; a?: { base: number; from: number; to: number }; b?: { base: number; from: number; to: number } };
   note: string;

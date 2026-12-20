@@ -1732,9 +1732,10 @@ registerProcessor("dj-limiter", Limiter);
    * then they sing it on their own up to the line. Where there is no such word, the band is gone for the last four
    * beats. `zero`: the frame the track's first sample falls on; `back`: the level of the voice's own way out
    * (`backNode`); `cents`: the voice is moved in pitch, and so is the word. The song's fader is down from the
-   * first strike on, for whoever asked to take over from. Null: nobody sings there, and nothing was changed.
+   * first strike on, for whoever asked to take over from. `strikes`: false, the word isn't struck (the singer alone
+   * for the last four beats, or nothing). Null: nobody sings there, and nothing was changed.
    */
-  const singIn = ({ deck, name, zero, T, beat, back, backNode, cents, level }) => {
+  const singIn = ({ deck, name, zero, T, beat, back, backNode, cents, level, strikes = true }) => {
     const sr = ctx.sampleRate;
     const loud = (tracks.get(deck.trackId) || {}).loud || 0;
     const soonest = ctx.currentTime + 0.12;
@@ -1747,7 +1748,7 @@ registerProcessor("dj-limiter", Limiter);
     // (on their own, a singer who was well under the band is brought up, so that it isn't the volume dropping that is heard)
     level = level || Math.max(1, Math.min(1.9, (0.7 * loud) / heard.top));
     let times = 0;
-    if (word) for (const k of [4, 3, 2]) if (!times && at(word.at) - k * beat >= soonest) times = k;
+    if (word && strikes) for (const k of [4, 3, 2]) if (!times && at(word.at) - k * beat >= soonest) times = k;
     let from;
     let sings;
     if (times) {
@@ -1785,78 +1786,6 @@ registerProcessor("dj-limiter", Limiter);
       send.gain.linearRampToValueAtTime(0, T);
     }
     return { from, sings, times, level, said: times ? `A's word struck ${times} times, then ${Math.max(0, (T - sings) / beat).toFixed(1)} beats of the singer alone` : "4 beats of A's singer alone" };
-  };
-  /** The two words of the last lines sung before sample `Ts` of a track that are best to strike: long enough, loud, and begun out of silence */
-  const hookOf = (name, Ts, B) => {
-    const sr = ctx.sampleRate;
-    for (const beats of [8, 16]) {
-      const heard = wordsIn(name, Ts - beats * B, (beats - 0.1) * B);
-      const good = heard ? heard.words.filter((w) => w.n >= 0.14 * sr && w.level >= 0.45 * heard.top && w.at + w.n < Ts) : [];
-      if (!good.length) continue;
-      const worth = (w) => Math.min(1, w.n / (0.7 * B)) + 0.6 * (w.level / heard.top) + Math.min(0.3, w.gap);
-      const ranked = [...good].sort((p, q) => worth(q) - worth(p));
-      return { heard, main: ranked[0], other: ranked.find((w) => Math.abs(w.at - ranked[0].at) > 0.5 * B) || ranked[0] };
-    }
-    return null;
-  };
-  /** The bar before `T`, where nobody sings and the band has gone quiet: the hook's word struck on the beat, then twice as fast, thinner and louder into the line */
-  const chopUp = ({ deck, name, zero, T, beat, cents, level, floor = 0 }) => {
-    const sr = ctx.sampleRate;
-    if (T - 4 * beat < ctx.currentTime + 0.1) return false;
-    const words = hookOf(name, Math.round((T - 4 * beat) * sr) - zero, beat * sr);
-    if (!words) return false;
-    const { heard, main } = words;
-    const out = cutFilter(deck, 160, deck.post);
-    out.frequency.setValueAtTime(160, T - 4 * beat);
-    out.frequency.exponentialRampToValueAtTime(700, T);
-    const long = Math.min(0.88 * beat, main.n / sr + 0.03);
-    const cut = voiceCut(name, Math.round(main.at), Math.round((long + 0.02) * sr), !!cents);
-    // (as loud as the singer was, and no less than `floor`: they carry that bar on their own)
-    const full = Math.min(2.4, Math.max(level * Math.min(1.5, heard.top / main.level), floor / (thinLevel(cut, 0, long * sr) || 1)));
-    for (const x of [4, 3, 2, 1.5, 1, 0.5]) strike(deck, cut, 0, T - x * beat, Math.min(long, x > 2 ? long : 0.46 * beat), full * (1.05 - 0.07 * x), out);
-    return true;
-  };
-  /**
-   * The hook over the other song's drop: one or two words of the last line sung before `T`, struck in time over the
-   * first bars of it (two strikes, the other word, and a late one; the second bar leaves its end free). Returns how
-   * many bars it goes on for (0: there was no word to take)
-   */
-  const stabs = ({ deck, name, zero, T, beat, cents, level, bars = 4 }) => {
-    const sr = ctx.sampleRate;
-    const B = beat * sr;
-    const Ts = Math.round(T * sr) - zero;
-    const words = hookOf(name, Ts, B);
-    if (!words) return 0;
-    const { heard, main, other } = words;
-    const out = cutFilter(deck, 160, deck.post);
-    const make = (w) => {
-      const len = Math.min(0.86 * beat, w.n / sr + 0.03);
-      return { len, cut: voiceCut(name, Math.round(w.at), Math.round((len + 0.02) * sr), !!cents), level: level * Math.min(1.5, heard.top / w.level) * 0.85 };
-    };
-    const m = make(main);
-    const o = make(other);
-    const CELL = [[0, m], [1, m], [2, o], [3.25, m], [4, m], [5, m], [6, o]];
-    // (the last of them rings on)
-    const delay = ctx.createDelay(2);
-    delay.delayTime.value = 0.75 * beat;
-    const again = ctx.createGain();
-    again.gain.value = 0.42;
-    const wet = ctx.createGain();
-    wet.gain.value = 0.5;
-    const send = ctx.createGain();
-    send.gain.value = 0;
-    out.connect(send).connect(delay).connect(wet).connect(deck.post);
-    delay.connect(again).connect(delay);
-    deck.fx.push(delay, again, wet, send);
-    send.gain.setValueAtTime(0, T + (bars * 4 - 2.1) * beat);
-    send.gain.linearRampToValueAtTime(1, T + (bars * 4 - 2.05) * beat);
-    for (let b = 0; b < bars * 4; b += 8)
-      for (const [x, w] of CELL) {
-        if (b + x >= bars * 4) continue;
-        const len = Math.min(w.len, x === 3.25 ? 0.68 * beat : w.len);
-        strike(deck, w.cut, 0, T + (b + x) * beat, len, w.level, out);
-      }
-    return bars;
   };
   /** Air rising into the line at `T` from `from` on: noise through a band that climbs, shut off on the line */
   const riser = (deck, from, T, level) => {
@@ -3921,8 +3850,7 @@ registerProcessor("dj-limiter", Limiter);
         let lifted = 0;
         let over = false;
         // How the build is come into (see HOOKS): this song's singer, about to ride on the other band, is heard alone up
-        // to the line; the other song's singer, about to come in over this band, has their first word struck on the
-        // beats before they do, the band holding its breath for the last of them
+        // to the line. (No word is struck over and over, in a mashup or a vocal transition: it sounded bad)
         let intro = null;
         let riserLevel;
         const zeroB = first - startB;
@@ -3930,48 +3858,12 @@ registerProcessor("dj-limiter", Limiter);
           if (bed === "b") {
             // (on their own as loud as they are about to be over the band, or a little more: they don't step back as it arrives)
             const level = Math.max(0.8, Math.min(1.25, 1.15 * liftOf(heardOf(plan.stemsA, (s) => zeroA + s, T1).level, ta, tb, under(swingB(T1)))));
-            intro = singIn({ deck: a, name: plan.stemsA, zero: zeroA, T: T1, beat, back, backNode, cents, level });
+            intro = singIn({ deck: a, name: plan.stemsA, zero: zeroA, T: T1, beat, back, backNode, cents, level, strikes: false });
             if (intro) {
               now.fa = 0;
               now.va = intro.level;
               moving.set(a.fader.gain, intro.from);
               moving.set(back, intro.sings);
-            }
-          } else if (both) {
-            const B4 = beat * sr;
-            const Ts = Math.round(T1 * sr) - zeroB;
-            const heard = wordsIn(plan.stemsB, Ts - 1.5 * B4, 6 * B4);
-            // (counted from the line: up to a bar after it)
-            const word = heard && pickupAt(heard, Ts + Math.round(3.5 * B4), B4, 5, 0.2);
-            const P = word ? (zeroB + word.at) / sr : 0;
-            let times = 0;
-            if (word && P >= T1 - 1.6 * beat) for (const k of [4, 3, 2]) if (!times && P - k * beat >= Math.max(ctx.currentTime + 0.12, T1 - 4.5 * beat)) times = k;
-            if (times) {
-              const len = Math.max(0.3 * beat, Math.min(0.88 * beat, word.n / sr + 0.05));
-              const cut = voiceCut(plan.stemsB, Math.round(word.at), Math.round((len + 0.02) * sr), !!cents);
-              const level = liftOf(plan.voiceLevel || heard.top * 0.6, tb, ta, under(swingA(T1)));
-              const to = cutFilter(b, 120, b.post);
-              for (let k = times; k > 0; k--) strike(b, cut, 0, P - k * beat, len, level * (0.8 + (0.2 * (times - k)) / Math.max(1, times - 1)), to);
-              const from = P - times * beat;
-              // (this song's own singer has gone by the first of them)
-              if (from < T1 - 0.1) {
-                out.cancelScheduledValues(0);
-                out.setValueAtTime(0, Math.max(ctx.currentTime, from - 0.15));
-                out.linearRampToValueAtTime(-1, Math.max(ctx.currentTime + 0.05, from));
-                // (a line that starts before the band's does is sung from its first word on)
-                if (P < T1 - 0.02) {
-                  vox.gain.setValueAtTime(0, P - 0.012);
-                  vox.gain.linearRampToValueAtTime(level, P);
-                  moving.set(vox.gain, P);
-                  now.vb = level;
-                }
-                if (P <= T1 + 0.3 * beat) {
-                  a.fader.gain.setValueAtTime(1, T1 - beat - 0.012);
-                  a.fader.gain.linearRampToValueAtTime(0, T1 - beat);
-                  now.fa = 0;
-                }
-              }
-              intro = { from, sings: P, times, hard: now.fa === 0, said: `B's word struck ${times} times into its first line` };
             }
           }
           if (intro) said.push(intro.said);
@@ -4053,7 +3945,6 @@ registerProcessor("dj-limiter", Limiter);
         let riding = false;
         let holding = false; // (the other song's singer is kept out of it meanwhile)
         let wound = false;
-        let chopped = 0; // (the level this song's voice had when its word took over from it, see "wind")
         const decide = (i) => {
           if (over) return;
           const step = steps[i];
@@ -4084,7 +3975,7 @@ registerProcessor("dj-limiter", Limiter);
             else if (holdBass) wind(b, Tland, plan.hook ? 190 : 320);
             // The last bar before the line. Where the other song has no build of its own it is given one, and where it goes
             // quiet, as many do, something carries the beat over: air rising into the line, and this song's singer, on
-            // their own for the last two beats if they are singing, or else their word struck faster and faster
+            // their own for the last two beats if they are singing
             if (plan.hook) {
               const onA = now.band === "a";
               const swing = (from, to) => (onA ? (ta ? swingOf(ta, positionAt(a, from), to - from) : 1) : tb ? swingOf(tb, plan.bStart + (from - t0) * (plan.speed || 1), to - from) : 1);
@@ -4108,17 +3999,6 @@ registerProcessor("dj-limiter", Limiter);
                     now.fb = 0;
                     said.push("2 beats of A's singer alone");
                   }
-                } else if ((thin || holdBass) && chopUp({ deck: b, name: who.name, zero: who.zero, T: Tland, beat, cents, level: who.level * (onA ? 1 : who.own && tb ? who.own.gain / (tb.gain || 1) : 1), floor: (0.5 * full) / (tb ? tb.gain || 1 : 1) })) {
-                  // (what is still sung there makes way for it)
-                  who.gain.setValueAtTime(who.level, T4 - 0.02);
-                  who.gain.linearRampToValueAtTime(0, T4);
-                  moving.set(who.gain, T4);
-                  if (onA) now.vb = 0;
-                  else {
-                    chopped = now.va;
-                    now.va = 0;
-                  }
-                  said.push(`${onA ? "B" : "A"}'s word struck faster and faster into the line`);
                 }
               }
               // Whatever the song does there, the level is held up to the line: beat by beat, a band that goes quiet is brought
@@ -4169,11 +4049,9 @@ registerProcessor("dj-limiter", Limiter);
               said.push(`B lands; up to ${rideBars} bars A's voice over B's drop${holdB ? " (B's singer held out)" : ""}`);
               tell(T, T + first8, { ...WHOLE_B, ...(holdB ? { vb: 0, wb: 0 } : {}), va: lift }, "A's voice over B's drop", h);
             } else {
-              // (the hook, struck over the first bars of the drop, where the other song leaves room for it)
-              const struck = plan.hook && now.band === "b" && (now.va > 0 || chopped) && !h.sb ? stabs({ deck: b, name: plan.stemsA, zero: zeroA, T, beat, cents, level: liftOf(h.ha.level, ta, tb) }) : 0;
-              if (now.va > 0 && !struck) echoOut(T);
+              if (now.va > 0) echoOut(T);
               go(T, WHOLE_B, QUICK, false, true);
-              said.push(struck ? `B lands, A's hook struck over its first ${struck} bars` : "B lands");
+              said.push("B lands");
               endAt(T);
             }
           } else if (riding) {
@@ -4385,7 +4263,8 @@ registerProcessor("dj-limiter", Limiter);
         if (move === "brake" && !settled) move = "sweep";
         if (move === "roll" && !own) move = "sweep";
         if (move === "spin" && !own) move = "echo";
-        // (the singer's way out: see HOOKS. Without a word to take or anyone singing up to the line, an echo)
+        // (the singer's way out: see HOOKS. Their word isn't struck over and over first: that sounded bad. Without
+        // anyone singing on their own up to the line, an echo)
         let sung = null;
         if (move === "hook") {
           const zero = last && last.rate === 1 ? Math.round(last.t * ctx.sampleRate) - Math.round(last.pos * ctx.sampleRate) : 0;
@@ -4394,7 +4273,7 @@ registerProcessor("dj-limiter", Limiter);
           const hp = cutFilter(a, 90, a.post);
           backNode.connect(hp);
           a.fx.push(backNode);
-          sung = own && plan.stems && plan.stems.a ? singIn({ deck: a, name: plan.stemsA, zero, T: end, beat, back: backNode.gain, backNode, cents: 0 }) : null;
+          sung = own && plan.stems && plan.stems.a ? singIn({ deck: a, name: plan.stemsA, zero, T: end, beat, back: backNode.gain, backNode, cents: 0, strikes: false }) : null;
           if (sung) {
             addFeed({ name: plan.stemsA, deck: a, frameOf: (s) => zero + s, parts: [{ which: "voc", to: backNode }], grid: { seg: plan.stems.seg, ...plan.stems.a }, audible: sung.sings, end });
             sung.node = backNode;
@@ -4414,7 +4293,7 @@ registerProcessor("dj-limiter", Limiter);
           g.linearRampToValueAtTime(0, T);
         };
         if (move === "hook") {
-          // Its singer's word struck on the beat, the line it starts sung with no band under it, and on the line the
+          // Its singer's last beats sung with no band under them, and on the line the
           // new track, the end of what was sung ringing out over it
           const level = sung.node.gain;
           const echo = echoOf(a, (beat > 0.6 ? 0.5 : 0.75) * beat, 0.5, 0.7, sung.node);
