@@ -253,16 +253,18 @@ export const Settings = () => {
       />
 
       <LunaSecureTextSetting
-        title="Fish Audio voice: API key (optional)"
-        desc="A Fish Audio API key (fish.audio, API keys). With it the DJ's lines are read by the Fish Audio voice below, ahead of all the others, on Fish Audio's free model (s3-pro-free), and where Fish Audio refuses that one (it is free within limits of fair use), on the same model paid for (s3-pro, about $15 for 12 hours of speech; every line is made once and kept). Only the text of each line is sent. Whenever Fish Audio doesn't answer, the voice that would read otherwise stands in. Leave empty not to use it"
-        value={state.fishVoiceKey}
+        title="Fish Audio key"
+        desc="Optional. A Fish Audio API key: the DJ's lines are read by the Fish Audio voice below, on its free model, or its paid one where the free one is refused. Only the text of each line is sent"
+        sx={{ marginTop: 0.75, minWidth: 280 }}
+        value={state.fishVoiceKey ?? ""}
         onChange={(e: any) => set("fishVoiceKey", String(e.target.value ?? ""))}
         onBlur={() => prepareStock()}
       />
       <LunaTextSetting
         title="Fish Audio voice"
-        desc="The voice's id, or a link to its page on fish.audio (fish.audio/m/…). Empty: Fish Audio's default voice"
-        value={state.fishVoice}
+        desc="The voice's id, or a link to its page on fish.audio. Empty: Fish Audio's default voice"
+        sx={{ height: "80%", marginTop: 0.25, minWidth: 280 }}
+        value={state.fishVoice ?? ""}
         onChange={(e: any) => set("fishVoice", String(e.target.value ?? ""))}
         onBlur={() => prepareStock()}
       />
