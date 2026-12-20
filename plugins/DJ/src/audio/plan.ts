@@ -11,9 +11,11 @@ export type MashWay = "voice" | "carry" | "layer";
  *   roll: its last beat repeated, in halves, then quarters, then eighths
  *   gate: chopped on and off in time       echo: cut on the line, its last beat ringing on over the new track
  *   wash: into a reverb that rings on      stutter: echoed out a beat early, and the new track's first hit taps its way in
+ *   hook: its singer's word struck on the beat, then the line it starts sung with no band under it, and the new track lands on
+ *         the end of that line. Takes the voice taken out of the track (see planHook): never picked by the planner itself
  */
-export type Move = "sweep" | "brake" | "muffle" | "roll" | "echo" | "spin" | "wash" | "gate" | "stutter";
-export const MOVES: Move[] = ["sweep", "brake", "muffle", "roll", "echo", "spin", "wash", "gate", "stutter"];
+export type Move = "sweep" | "brake" | "muffle" | "roll" | "echo" | "spin" | "wash" | "gate" | "stutter" | "hook";
+export const MOVES: Move[] = ["sweep", "brake", "muffle", "roll", "echo", "spin", "wash", "gate", "stutter", "hook"];
 /**
  * How the two tracks of a blend cross. swap: the bass changes hands in the middle. filter: also thins the outgoing
  * track from below afterwards (two dense songs). muffle: the incoming track comes in muffled and opens up, and the
@@ -80,6 +82,8 @@ export type Plan = {
   stemsA?: string;
   stemsB?: string;
   /** ...which come in pieces of `seg` samples: piece i of a track is from its sample base + i * seg, and pieces from..to are the ones the mashup plays */
+  /** A mashup: its singer is played with, as DJs do (a word struck on the beat before the line, the singer alone up to it, the hook over the drop): see HOOKS in mixer.page.js */
+  hook?: boolean;
   stems?: { seg: number; a?: { base: number; from: number; to: number }; b?: { base: number; from: number; to: number } };
   note: string;
 };
@@ -257,6 +261,7 @@ const drop = ({ aCut, room, longest, pA, pB, bStart, recent, want, where, hotA, 
     spin: hotA ? fits(short) : 0,
     echo: fits(1),
     stutter: hotB && kickB && pB <= 0.75 ? fits(before + 1) : 0,
+    hook: 0,
   };
   const up = pB < pA;
   let order: Move[];
@@ -285,6 +290,7 @@ const drop = ({ aCut, room, longest, pA, pB, bStart, recent, want, where, hotA, 
     spin: `spun back ${over}`,
     echo: "cut with an echo",
     stutter: `echoed out ${before} beat${before > 1 ? "s" : ""} early, the new track tapping its way in`,
+    hook: "",
   };
   return { kind: "drop", move, aStart: aCut - L, duration: L, bStart, bAt: L, swapAt: L, beats, period: pA, periodB: pB, note: `${how[move]}, new track lands on ${where}, ${(60 / pA).toFixed(1)} → ${(60 / pB).toFixed(1)} BPM` };
 };
@@ -594,4 +600,48 @@ export const planTransition = (a: Analysis, b: Analysis, opts: Options): Plan =>
     drop({ aCut, room: aCut - earliest - 0.3, longest: 8, pA, pB: gB.period, bStart, recent: opts.recent, want: opts.want, where: "the bar", hotA: hotBefore(a, aCut), kickA: !!gA.onKick, hotB: hotFrom(b, bStart), kickB: !!gB.onKick }) ??
     fade(a, b, earliest, 5, "past the mix-out point")
   );
+};
+
+// ------------------ OUT BY THE SINGER ------------------
+/** How long before its line the singer's way out may begin: a word up to six beats before it, struck four times, and a little in hand */
+export const HOOK_BEATS = 11;
+/**
+ * The lines of the outgoing track its singer could leave it on (see the move "hook"), between `from` and where the track has
+ * wound down: where its four-bar phrases start. Which of them a singer really sings up to is for the mixer to find out
+ * (see hookAt in mixer.page.js). Undefined: one of the two has no beat to do it on.
+ */
+export const hookLines = (a: Analysis, b: Analysis, from: number): { lines: number[]; beat: number } | undefined => {
+  const gA = usable(a.grid) ? a.grid : usable(a.tail) ? a.tail : null;
+  const gB = usable(b.head) ? b.head : usable(b.grid) ? b.grid : null;
+  if (!gA || !gB) return undefined;
+  const last = Math.min(a.lastSound - 0.2, a.outroStart + 8 * gA.period);
+  const lines: number[] = [];
+  a.bars.forEach((bar, i) => {
+    if (bar >= from + HOOK_BEATS * gA.period && bar <= last && startsPhrase(a, i)) lines.push(snap(gA, bar));
+  });
+  return { lines, beat: gA.period };
+};
+/** Where a track is landed on out of nothing: a line near its start that it comes up on. Not more than `until` seconds into it */
+const landingOf = (b: Analysis, g: Grid, until: number) => {
+  const body = barAtOrBefore(b, g, b.introEnd + 0.05);
+  const start = mixInPoint(b, g);
+  const places = [start, body, ...(b.sections ?? []).map((s) => barAtOrBefore(b, g, s.t + 0.05))].filter((t) => t >= start - 0.05 && t <= until).sort((x, y) => x - y);
+  // (a line the track comes up on, best with everything in; and the sooner the better, a decibel for every twelve seconds of it)
+  const worth = (t: number) => {
+    const i = barIndex(b, t + 0.3);
+    const rise = Math.max(0, Math.min(10, barLevel(b, i) - Math.max(-20, barLevel(b, i - 1))));
+    const section = (b.sections ?? []).find((s) => Math.abs(s.t - t) < g.period);
+    return Math.max(-12, barLevel(b, i)) + 0.5 * Math.max(i > 0 ? rise : 0, Math.min(10, section?.rise ?? 0)) - t / 12;
+  };
+  return [...places].sort((x, y) => worth(y) - worth(x))[0] ?? start;
+};
+/** The outgoing track left on the line at `aCut` by its singer (the move "hook"); `stems`: its voice, taken out */
+export const planHook = (a: Analysis, b: Analysis, aCut: number, stemsA: string, stems: NonNullable<Plan["stems"]>): Plan | undefined => {
+  const gA = usable(a.grid) ? a.grid : usable(a.tail) ? a.tail : null;
+  const gB = usable(b.head) ? b.head : usable(b.grid) ? b.grid : null;
+  if (!gA || !gB) return undefined;
+  const L = HOOK_BEATS * gA.period;
+  if (aCut - L < 0) return undefined;
+  const bStart = landingOf(b, gB, Math.min(60, 0.3 * b.lastSound));
+  return { kind: "drop", move: "hook", aStart: aCut - L, duration: L, bStart, bAt: L, swapAt: L, beats: HOOK_BEATS, period: gA.period, periodB: gB.period, stemsA, stems, note: `left by its singer on the line at ${aCut.toFixed(1)}s, new track lands at ${bStart.toFixed(1)}s of it, ${(60 / gA.period).toFixed(1)} → ${(60 / gB.period).toFixed(1)} BPM` };
 };

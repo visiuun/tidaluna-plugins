@@ -385,8 +385,9 @@ const MOVE_SAYS: Record<string, string> = {
   spin: "the old one is spun back",
   wash: "the old one goes into a reverb",
   stutter: "the new one taps its way in",
+  hook: "the old one's singer, alone up to the line",
 };
-const MOVE_MARK: Record<string, string> = { brake: "Brake", sweep: "Sweep", muffle: "Muffle", roll: "Roll", gate: "Gate", echo: "Echo out", spin: "Spinback", wash: "Reverb", stutter: "Stutter" };
+const MOVE_MARK: Record<string, string> = { brake: "Brake", sweep: "Sweep", muffle: "Muffle", roll: "Roll", gate: "Gate", echo: "Echo out", spin: "Spinback", wash: "Reverb", stutter: "Stutter", hook: "Vocal" };
 const NEXT: Record<Kind, string> = { blend: "Blending in", drop: "Dropping in", fade: "Fading in", cut: "Cutting to", mashup: "Mashing up with" };
 type Live = CoverTransition & { p: number };
 /**

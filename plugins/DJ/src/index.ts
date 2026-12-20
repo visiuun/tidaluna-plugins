@@ -139,7 +139,7 @@ log("DJ loaded");
 void (async () => {
   try {
     const adapter = await (navigator as any).gpu?.requestAdapter();
-    log(adapter ? `WebGPU: available (${[adapter.info?.vendor, adapter.info?.architecture].filter(Boolean).join(" ") || "GPU"}); the DJ's vocal separator still runs on the processor` : "WebGPU: not available here (TIDAL has to be started with --enable-unsafe-webgpu); the vocal separator runs on the processor");
+    log(adapter ? `WebGPU: available (${[adapter.info?.vendor, adapter.info?.architecture].filter(Boolean).join(" ") || "GPU"}); the vocal separator runs on it` : "WebGPU: not available here (TIDAL has to be started with --enable-unsafe-webgpu); the vocal separator runs on the processor");
   } catch (err) {
     log(`WebGPU: not available here (${String((err as Error)?.message ?? err)})`);
   }

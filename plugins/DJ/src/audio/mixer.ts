@@ -34,6 +34,10 @@ export type MashSide = {
   horizon?: number;
   /** ...and whether it was asked for (and is being waited for): then the sooner its build starts the better, by a lot */
   hurry?: boolean;
+  /** ...or whether it is a transition, the other song being the next one: then the later in the playing song the better */
+  leave?: boolean;
+  /** The other song: the latest place in it to land on (seconds) */
+  until?: number;
   /** (a track read at double or half time) */
   every?: number;
 };
@@ -380,6 +384,13 @@ export class Mixer {
   mashMatch(a: string, b: string, A: MashSide, B: MashSide, free: boolean, exact = false) {
     return this.call<MashFit>("mashMatch", { a, b, A, B, free, exact });
   }
+  /**
+   * Of the lines at `lines` (seconds into a track whose voice is kept under `name`), the ones its singer can leave it on (see the
+   * move "hook" in plan.ts), best first. `beat` in seconds
+   */
+  hookAt(name: string, lines: number[], beat: number) {
+    return this.call<{ at: number; score: number; how: string }[]>("hookAt", { name, lines, beat });
+  }
   /** Turns the mashup that is playing round (the other song's band, the other singer), from the next bar line */
   mashFlip() {
     return this.call<{ ok: boolean; bed?: "a" | "b"; at?: number; /** why not: only one version (one), not started (early), about to land (late), still turning from the last time (busy), no mashup (none) */ why?: "one" | "early" | "late" | "busy" | "none" }>("mashFlip", {});
@@ -414,7 +425,7 @@ export class Mixer {
     return (await this.call<{ start: number }>("startAlone", { deck: deck.ref, track: deck.id, pos, when, fade })).start;
   }
   transition(a: Deck, b: Deck, plan: Plan, t0: number, stretchKey?: string) {
-    return this.call<{ swap: number; end: number; bStart: number; nudgeMs?: number; beatShift?: number; bassBeat?: number; move?: Move; style?: Style; first?: number; mid?: number; lift?: number; levels?: { voice: number; band: number } }>("transition", { a: a.ref, b: b.ref, track: b.id, plan, t0, stretchKey });
+    return this.call<{ swap: number; end: number; bStart: number; nudgeMs?: number; beatShift?: number; bassBeat?: number; move?: Move; style?: Style; first?: number; mid?: number; lift?: number; levels?: { voice: number; band: number }; /** how the singer left (the move "hook") */ said?: string }>("transition", { a: a.ref, b: b.ref, track: b.id, plan, t0, stretchKey });
   }
   /** The DJ speaks, optionally over a deck that fades away and/or into a deck that starts under the line */
   async talk(clip: Clip, opts: { a?: Deck; t0?: number; b?: Deck; pos?: number; intro?: number }) {

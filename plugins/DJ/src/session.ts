@@ -3,7 +3,7 @@
 // transition and talk break, and follows what you do with TIDAL's own controls.
 import type { Analysis } from "./audio/analysis";
 import { closeAnyMixer, Mixer, type Clip, type Deck, type Loaded, type MashFit, type MashSide } from "./audio/mixer";
-import { planNow, planTransition, type MashWay, type Mixing, type Move, type Plan, type Recent, type Style } from "./audio/plan";
+import { HOOK_BEATS, hookLines, planHook, planNow, planTransition, type MashWay, type Mixing, type Move, type Plan, type Recent, type Style } from "./audio/plan";
 import { prepareSeparator, separate, separatorProgress, STEM_MARGIN, STEM_PIECE } from "./audio/stems";
 import {
   anchorFromSegment,
@@ -228,8 +228,10 @@ type Carry = {
   mashUntil: number;
 };
 /** What the mixer says of a transition it has scheduled (see Mixer.transition) */
-type Scheduled = { swap: number; end: number; bStart: number; bassBeat?: number; first?: number; mid?: number; nudgeMs?: number; beatShift?: number; move?: Move; style?: Style };
-type Prep = { forId: string; fromId: string; plan?: Plan; stretchKey?: string; working?: boolean; /** The DJ introduces the incoming set over this transition */ voice?: boolean; /** A mashup: what it was matched on */ mash?: TransitionDetail["mash"] };
+/** A track as its voice and the rest, piece by piece: piece i of it is STEM_PIECE samples from `base` + i pieces on */
+type Stems = { name: string; what: { id?: string; key?: string }; base: number; band: boolean; voice: Map<number, number[]>; level: Map<number, number[]>; making: Map<number, Promise<number[]>> };
+type Scheduled = { swap: number; end: number; bStart: number; bassBeat?: number; first?: number; mid?: number; nudgeMs?: number; beatShift?: number; move?: Move; style?: Style; said?: string };
+type Prep = { forId: string; fromId: string; plan?: Plan; stretchKey?: string; working?: boolean; /** The DJ introduces the incoming set over this transition */ voice?: boolean; /** A mashup: what it was matched on */ mash?: TransitionDetail["mash"]; /** It is left by its singer (see sungOut) */ sung?: boolean };
 
 const TICK_MS = 200;
 /** How far TIDAL's own position (and with it the lyrics) may be from the sound before it is put right, seconds */
@@ -345,6 +347,60 @@ export const mashGrid = (an: Analysis, from = 0): { period: number; bar0: number
   if (!best || best.m1 - best.m0 < 40 || !(best.slope > 0.8 && best.slope < 8)) return undefined;
   // (a line through the tracked beats: never put on the kick, so the two songs' drums are read against each other)
   return { period: best.slope / 4, bar0: best.at, phrase: (((an.phrasePhase - best.m0) % 4) + 4) % 4, last: Math.min(an.lastSound, best.at + best.slope * (best.m1 - best.m0)), kick: false };
+};
+
+// A stretch counts as sung when the voice is 0.15 of the sound or more in four of every ten seconds.
+// (That is low for a lead vocal, which is usually over half: but of a processed voice, chopped or
+// through a vocoder, the separator only gets part, and such a song is still one with a singer.
+// What comes out faint is brought up where it is used: see the voice's level in the mixer.)
+const SUNG = 0.15;
+const sung = (voice: number[]) => voice.filter((v) => v >= SUNG).length / Math.max(1, voice.length) >= 0.4;
+const tenths = (voice: number[]) => voice.map((v) => Math.min(9, Math.round(v * 10))).join("");
+// A singer to build a mashup on is more than that: a lead voice, 0.3 of the sound or more in nearly
+// half of the seconds heard. Vocal chops and samples come out at 0.2 or so, and a mashup made of
+// those is two instrumentals with what the separator left behind brought up to the level of a
+// singer (it sounded like it).
+const LEAD = 0.3;
+const hasLead = (voice: number[]) => voice.length >= 4 && voice.filter((v) => v >= LEAD).length / voice.length >= 0.45;
+// (The other song is left with its own ending to play, not joined so late that it is nearly over)
+// (...and with its beat read at double or half time where that is what brings it within reach of
+// this one's: a voice at 87 over drum and bass at 174. Its bars are then half or twice as long,
+// and its phrases start on other ones)
+const otherSide = (an: Analysis, g: NonNullable<ReturnType<typeof mashGrid>>, beat: number): MashSide => {
+  const s: MashSide = { period: g.period, bar0: g.bar0, phrase: g.phrase, body: Math.max(an.introEnd, g.bar0), from: 0, last: Math.min(g.last, an.outroStart + 4 * g.period), sections: an.sections ?? [], kick: g.kick };
+  const fold = Math.round(Math.log2(s.period / beat));
+  if (fold === 1) return { ...s, period: s.period / 2, phrase: 2 * s.phrase, every: 8 };
+  if (fold === -1) return { ...s, period: s.period * 2, bar0: s.bar0 + (s.phrase % 2) * 4 * s.period, phrase: (s.phrase - (s.phrase % 2)) / 2, every: 2 };
+  return s;
+};
+/** Which way round a mashup is, by who was heard singing in its build (see the comment where a mashup is put together) */
+const wayRound = (fit: MashFit, heardA: number[], heardB: number[], named: boolean) => {
+  const singsA = sung(heardA);
+  const singsB = sung(heardB);
+  const leadA = hasLead(heardA);
+  const leadB = hasLead(heardB);
+  const share = (voice: number[]) => voice.filter((v) => v >= LEAD).length / Math.max(1, voice.length);
+  // (...and is more of a voice: what the separator takes for one in a song without a singer, the lead of a
+  // synth, comes out a smaller share of the sound than a singer does)
+  const mean = (voice: number[]) => voice.reduce((x, y) => x + y, 0) / Math.max(1, voice.length);
+  const theirs = fit.halves[0] + 0.1 * share(heardB) + 0.3 * mean(heardB);
+  const ours = fit.halves[1] + 0.1 * share(heardA) + 0.3 * mean(heardA);
+  let way: MashWay;
+  let bed: "a" | "b";
+  if (leadA) {
+    way = singsB ? "voice" : "carry";
+    bed = leadB && theirs > ours + 0.05 ? "a" : "b";
+  } else if (leadB) {
+    way = "voice";
+    bed = "a";
+  } else if (named) {
+    way = singsA ? (singsB ? "voice" : "carry") : singsB ? "voice" : "layer";
+    bed = singsA ? "b" : "a";
+  } else {
+    way = "layer";
+    bed = "b";
+  }
+  return { way, bed, theirs, ours };
 };
 
 /** About how many seconds the search for the other song takes (see mashLead for what comes after it) */
@@ -1225,6 +1281,7 @@ class Session {
       // the next transition's tempo shift and the DJ's line for it can wait the few seconds that takes)
       if (next?.ready && cur.deck.loaded.analysed && !(this.piecing && this.prep?.forId !== next.track.id)) this.prepare(cur, next, pos);
       const prep = this.prep;
+      if (next?.ready && prep?.plan && prep.forId === next.track.id && prep.fromId === cur.item.track.id) this.trySung(cur, next, prep, pos, now);
       if (next?.ready && prep && prep.forId === next.track.id && prep.fromId === cur.item.track.id && !prep.working) await this.arm(cur, next, prep, pos);
       // The track ran out with nothing ready to follow it
       if (!this.pending && pos >= a.lastSound - 0.05) {
@@ -1273,6 +1330,207 @@ class Session {
     }
   }
 
+  /**
+   * Left by its singer. An ordinary transition (see prepare) is made whenever there is nothing better; better is what DJs do with
+   * a song that is sung, and what that takes is its voice, taken out, which takes a while. So once the song is well into its second
+   * half, and with the ordinary transition standing by, it is seen whether this one can be had for these two.
+   */
+  private sungFor?: string;
+  private trySung(cur: Playing, next: Item, prep: Prep, pos: number, now: number) {
+    if (!settings.vocalMixes || settings.mixing !== "auto" || this.immediate || prep.sung || prep.mash || prep.working) return;
+    if (this.mashing || this.mashNext || this.piecing || this.alt?.building || now < this.mashUntil) return;
+    // (mashup mode has the first go)
+    if (!this.follow && settings.mashupMode && this.autoMashFor !== cur.item.track.id) return;
+    const key = `${cur.item.track.id}>${next.track.id}`;
+    if (this.sungFor === key) return;
+    // (only on a graphics card: on the processor it takes all of it for a minute, for every song)
+    if (!(navigator as { gpu?: unknown }).gpu) return;
+    const last = cur.deck.map[cur.deck.map.length - 1];
+    if (!last || last.rate !== 1 || last.t > now) return;
+    // (the rest of the song is what it costs: never more than its last third or so)
+    const end = cur.deck.analysis.lastSound;
+    const early = Math.max(0.6 * end, end - 100);
+    if (pos < early - 70) return;
+    this.sungFor = key;
+    if (end - pos < 25) return;
+    void this.sungOut(cur, next, prep, early).catch((err) => warn("Couldn't work out a vocal transition", err));
+  }
+
+  /**
+   * The vocal transition out of `cur`, from `early` seconds into it on. Where the two go together (tempo, key, beat: see mashVerdict)
+   * it is the same thing as a mashup, with the song that is next anyway: this one's singer over the other's build until that one
+   * drops (see mashMatch, and HOOKS in mixer.page.js for what is done with the singer). Where they don't, the singer leaves alone, on a
+   * line they sing up to, and the next song lands on it (the move "hook" in plan.ts). Everything it takes is made before it is
+   * settled on, so nothing can come too late; until then, and if nothing comes of it, the ordinary transition stands.
+   */
+  private async sungOut(cur: Playing, next: Item, prep: Prep, early: number) {
+    const a = cur.deck.analysis;
+    const b = next.ready!.analysis;
+    const idA = cur.deck.loaded.id;
+    const idB = next.ready!.id;
+    const names = `${cur.item.track.title} → ${next.track.title}`;
+    const still = () => !this.stopped && this.current === cur && this.prep === prep && !this.pending && !this.awaiting && !this.mashing && !this.mashNext && !this.immediate && this.items[0] === next;
+    const here = () => cur.deck.positionAt(this.mixer.now);
+    const started = await prepareSeparator();
+    if (started.backend !== "webgpu" || !still()) return;
+    const sr = 44100;
+    const tag = `v${Date.now().toString(36)}`;
+    const sets: string[] = [];
+    const { stems, pieceOf } = this.stemShop(tag, sets);
+    const base = Math.round(Math.max(here() + 2, early - 8) * sr);
+    const A = stems(`${tag}a`, { id: idA }, base, false);
+    const lastA = Math.floor((a.lastSound * sr - base) / STEM_PIECE) - 1;
+    let per = 1.5;
+    /** Makes the pieces `from`..`to` (not `to` itself) of a set, gently while the window is out of sight (there may be a game in front of it). False: the song has moved on */
+    const makeAll = async (s: Stems, from: number, to: number) => {
+      for (let i = from; i < to; i++) {
+        if (!still()) return false;
+        if (s.voice.has(i)) continue;
+        const t = performance.now();
+        await pieceOf(s, i);
+        per += (Math.min(6, (performance.now() - t) / 1000) - per) * 0.3;
+        if (document.hidden) await new Promise((r) => setTimeout(r, 1200));
+      }
+      return still();
+    };
+    const pace = () => per * 1.2 + (document.hidden ? 1.3 : 0);
+    let stretchKey: string | undefined;
+    let kept = false;
+    const settle = (plan: Plan, more: Partial<Prep>) =>
+      this.run(() => {
+        // (ARM_LEAD before it starts it is scheduled, and it has to be there by then)
+        if (!still() || cur.deck.timeAt(plan.aStart) < this.mixer.now + ARM_LEAD + 0.5) return false;
+        if (prep.stretchKey) void this.mixer.dropStretch(prep.stretchKey);
+        Object.assign(prep, { plan, stretchKey: undefined, sung: true, ...more });
+        return true;
+      });
+    const mash = async (): Promise<string> => {
+      const gridA = mashGrid(a, here());
+      const gridB = mashGrid(b);
+      if (!gridA || !gridB) return "no steady beat";
+      const beat = gridA.period;
+      const bar = 4 * beat;
+      const pre = 4 * beat;
+      if (!(await makeAll(A, 0, Math.min(2, lastA)))) return "moved on";
+      // (a build of 32 bars is some twelve pieces of each of the two)
+      const from = Math.max(early, here() + ARM_LEAD + 8 + 24 * pace());
+      const sideA: MashSide = { period: beat, bar0: gridA.bar0, phrase: gridA.phrase, body: a.introEnd, from, last: gridA.last, sections: a.sections ?? [], kick: gridA.kick, stems: A.name, horizon: 1000, leave: true };
+      const fit = await this.mixer.mashMatch(idA, idB, sideA, { ...otherSide(b, gridB, beat), until: Math.min(90, 0.4 * b.lastSound) }, false, true);
+      const verdict = fit.ok ? mashVerdict(fit) : undefined;
+      if (!fit.ok || !verdict?.ok || Math.abs(fit.joins) > 0.03) return describeFit(fit) + (verdict ? ` (${verdict.why ?? "too many joins"})` : "");
+      if (!still()) return "moved on";
+      const whole = fit.bars1 + fit.bars2;
+      const hold = pre + whole * bar;
+      const x0 = Math.round((fit.bPos - pre * fit.speed) * sr);
+      if (x0 < 0) return "no room before the other's build";
+      const i0 = Math.max(0, Math.floor(((fit.aPos - HOOK_BEATS * beat - 0.25) * sr - base) / STEM_PIECE));
+      const i1 = Math.ceil(((fit.aPos + whole * bar + 0.3) * sr - base) / STEM_PIECE);
+      // This song's voice first: without a singer in it, or in the other, it isn't worth the rest
+      if (!(await makeAll(A, i0, Math.min(i1, lastA + 1)))) return "moved on";
+      const over = (s: Stems, from: number, to: number) => Array.from({ length: Math.max(0, to - from) }, (_, k) => s.voice.get(from + k) ?? []).flat();
+      const heardA = over(A, Math.max(i0, Math.floor((fit.aPos * sr - base) / STEM_PIECE)), Math.ceil(((fit.aPos + fit.bars1 * bar) * sr - base) / STEM_PIECE));
+      if (Math.abs(fit.speed - 1) > 2e-5 || Math.abs(fit.pitch - 1) > 2e-5) {
+        const glide = Math.abs(fit.speed - 1) > 0.02 || Math.abs(fit.joins) > 0.01 ? 28 : 16;
+        stretchKey = await this.mixer.stretch(idB, x0, fit.speed, Math.round(hold * sr), Math.round(glide * sr), fit.pitch);
+      }
+      const B = stems(`${tag}b`, stretchKey ? { key: stretchKey } : { id: idB }, stretchKey ? 0 : x0, true);
+      const countB = Math.ceil(((hold + 1) * sr) / STEM_PIECE);
+      const cents = fit.voice || 0;
+      void this.mixer.stemShift(A.name, -cents);
+      void this.mixer.stemShift(B.name, cents);
+      if (!(await makeAll(B, 0, countB))) return "moved on";
+      const nB = Math.ceil(((pre + fit.bars1 * bar) * sr) / STEM_PIECE);
+      const skip = Math.floor(pre);
+      const heardB = over(B, 0, nB).slice(skip);
+      const loudB = Array.from({ length: nB }, (_, k) => B.level.get(k) ?? []).flat().slice(skip);
+      const { way, bed } = wayRound(fit, heardA, heardB, false);
+      if (way === "layer") return `nobody sings there (${tenths(heardA)} / ${tenths(heardB)})`;
+      const sungB = loudB.filter((_, k) => heardB[k] >= SUNG).sort((x, y) => x - y);
+      const ride = bed === "b" ? fit.bars2 : 0;
+      const total = fit.bars1 + ride;
+      const plan: Plan = {
+        kind: "mashup",
+        aStart: fit.aPos - pre,
+        duration: pre + total * bar,
+        bStart: x0 / sr,
+        bAt: 0,
+        swapAt: pre,
+        beats: total * 4,
+        period: beat,
+        speed: fit.speed,
+        way,
+        bed,
+        voiceCents: cents,
+        sings: { a: sung(heardA), b: sung(heardB) },
+        voiceLevel: sungB.length ? sungB[sungB.length >> 1] : 0,
+        pre,
+        bars1: fit.bars1,
+        bars2: ride,
+        hold: fit.at.lift < 6,
+        hook: true,
+        stemsA: A.name,
+        stemsB: B.name,
+        stems: { seg: STEM_PIECE, a: { base, from: i0, to: Math.ceil(((fit.aPos + total * bar + 0.3) * sr - base) / STEM_PIECE) }, b: { base: B.base, from: 0, to: Math.ceil(((pre + total * bar + 1) * sr) / STEM_PIECE) } },
+        note: `${fit.bars1} bars of ${bed === "b" ? "its singer over the next song's build" : "the next song's singer over its band"}, then the next one lands`,
+      };
+      const ok = await settle(plan, { stretchKey, mash: { speed: fit.speed, semitones: fit.semitones, voice: cents, fit: fit.fit, notes: fit.notes, rhythm: fit.rhythm, shift: fit.shift } });
+      if (!ok) return "not in time";
+      kept = true;
+      log(`Vocal transition ${names}: ${plan.note}, at ${plan.aStart.toFixed(1)}s (${describeFit(fit)})`);
+      return "";
+    };
+    const alone = async (): Promise<string> => {
+      const at = hookLines(a, b, Math.max(early, a.lastSound - 80, here() + ARM_LEAD + 3));
+      if (!at) return "no steady beat";
+      const pieceAt = (t: number) => Math.floor((t * sr - base) / STEM_PIECE);
+      const lines = at.lines.filter((t) => pieceAt(t - (HOOK_BEATS + 1) * at.beat) >= 0 && pieceAt(t + 2 * at.beat) <= lastA).reverse();
+      const span = (t: number) => ({ from: pieceAt(t - (HOOK_BEATS + 1) * at.beat), to: pieceAt(t + 2 * at.beat) + 1 });
+      // (from the end of the song back: the first lines that will do are the best ones)
+      let best: { at: number; score: number; how: string } | undefined;
+      for (let i = 0; i < lines.length && !(best && best.score > 0.9); i += 3) {
+        const some = lines.slice(i, i + 3);
+        for (const t of some) if (!(await makeAll(A, span(t).from, span(t).to))) return "moved on";
+        const found = (await this.mixer.hookAt(A.name, some, at.beat))[0];
+        // (an eighth of a point for every minute is what a line loses among its three: the same from one three to the next)
+        const score = found ? found.score - (0.35 * (lines[0] - some[0])) / 60 : 0;
+        if (found && score > (best?.score ?? 0.7) && cur.deck.timeAt(found.at - HOOK_BEATS * at.beat) > this.mixer.now + ARM_LEAD + 1) best = { ...found, score };
+      }
+      if (!best) return "nobody sings up to a line";
+      const s = span(best.at);
+      const plan = planHook(a, b, best.at, A.name, { seg: STEM_PIECE, a: { base, from: s.from, to: s.to } });
+      if (!plan) return "no room";
+      if (!(await settle(plan, {}))) return "not in time";
+      kept = true;
+      log(`Vocal transition ${names}: ${plan.note} (${best.how}, ${best.score.toFixed(2)})`);
+      return "";
+    };
+    try {
+      const plain = prep.plan!;
+      const why = await mash();
+      if (why && still()) {
+        // (of two songs that can be blended, not every one is cut: not two in a row)
+        const not = plain.kind === "blend" && recent.moves[0] === "hook" && this.lastHook ? "the last one was one" : await alone();
+        if (not) log(`No vocal transition ${names}: over the next song: ${why}; on its own: ${not}`);
+      }
+      if (!kept) return;
+      const plan = prep.plan!;
+      const over = cur.deck.timeAt(plan.aStart) + plan.duration;
+      const on = () => this.prep === prep || this.pending?.item === next || (this.current?.item === next && this.mixer.now < over + 6);
+      while (!this.stopped && on()) await new Promise((r) => setTimeout(r, 1000));
+      if (this.stopped || plan.kind !== "mashup" || this.current?.item !== next) return;
+      const went = (await this.mixer.feedState().catch(() => undefined))?.arrangement;
+      if (went?.length) log(`Vocal transition as it went (${names}): ${went.join("; ")}`);
+      // (the screens go back to the song)
+      const done = getStatus().transition;
+      if (done?.kind === "mashup" && done.toId === next.track.id) setStatus({ transition: undefined });
+    } finally {
+      for (const name of sets) void this.mixer.stemDrop(name);
+      if (stretchKey && !kept) void this.mixer.dropStretch(stretchKey);
+    }
+  }
+  /** Whether the last transition was a singer's way out (see sungOut) */
+  private lastHook = false;
+
   /** Schedules the prepared transition once it's a few seconds away */
   private async arm(cur: Playing, next: Item, prep: Prep, pos: number) {
     const now = this.mixer.now;
@@ -1287,8 +1545,8 @@ class Session {
     let stretchKey = prep.stretchKey;
     if (plan.kind === "mashup" && t0 < now + 0.3) {
       // Too late for it: the track simply comes next, mixed in the usual way
-      log("Missed the start of the mashup");
-      setStatus({ note: "Missed the moment for that mashup. Try again" });
+      log(prep.sung ? "Missed the start of the vocal transition" : "Missed the start of the mashup");
+      if (!prep.sung) setStatus({ note: "Missed the moment for that mashup. Try again" });
       this.prep = undefined;
       return;
     }
@@ -1314,15 +1572,17 @@ class Session {
       if (plan.kind === "mashup") {
         this.mashUntil = sched.end;
         setStatus({ segment: next.segment.title, busy: undefined, note: undefined });
-        log(`Mashup scheduled: it starts ${((sched.first ?? t0) - now).toFixed(1)}s from now (${plan.note}${sched.levels ? `; the voice at ${(20 * Math.log10(sched.levels.voice)).toFixed(1)} dBFS over a band at ${(20 * Math.log10(sched.levels.band)).toFixed(1)}, ${(sched.lift ?? 1) >= 1 ? "brought up" : "brought down"} by ${Math.abs(20 * Math.log10(sched.lift || 1)).toFixed(1)} dB` : ""})`);
+        log(`${prep.sung ? "Vocal transition" : "Mashup"} scheduled: it starts ${((sched.first ?? t0) - now).toFixed(1)}s from now (${plan.note}${sched.levels ? `; the voice at ${(20 * Math.log10(sched.levels.voice)).toFixed(1)} dBFS over a band at ${(20 * Math.log10(sched.levels.band)).toFixed(1)}, ${(sched.lift ?? 1) >= 1 ? "brought up" : "brought down"} by ${Math.abs(20 * Math.log10(sched.lift || 1)).toFixed(1)} dB` : ""})`);
       }
       const move = sched.move ?? plan.move;
       const style = sched.style ?? plan.style;
       if (plan.kind === "drop" && move) used(recent.moves, move);
+      this.lastHook = move === "hook";
       if (plan.kind === "blend" && style) used(recent.blends, style);
       if (plan.kind === "fade" && plan.duration > 2) used(recent.fades, style ?? "plain");
       this.announce(cur, next, plan, t0, sched, prep.mash);
       if (plan.kind === "blend") log(`Blend scheduled: drums lined up by moving the incoming track ${sched.nudgeMs ?? 0} ms${sched.beatShift ? `, and ${sched.beatShift} beat(s) later so the patterns match` : ""}; ${style === "echo" || style === "roll" ? `the old track ${style === "roll" ? "rolls into" : "is cut with an echo on"}` : "bass hands over on"} beat ${sched.bassBeat ?? "?"}`);
+      if (sched.said) log(`Left by its singer: ${sched.said}`);
       if (plan.kind === "drop" && move !== plan.move) log(`The old track leaves another way than planned: ${move} (it is not on its own untouched sound)`);
       // (The mixer has to have it worked out before it starts: if it ever hasn't, that should be known)
       const ahead = t0 - this.mixer.now;
@@ -1333,7 +1593,7 @@ class Session {
         warn("Couldn't schedule the mashup", err);
         this.mixer.dispose(deck);
         this.prep = undefined;
-        setStatus({ note: "That mashup didn't work out. Try again", busy: undefined });
+        if (!prep.sung) setStatus({ note: "That mashup didn't work out. Try again", busy: undefined });
         return;
       }
       // Never leave silence because of a scheduling error: cut straight over
@@ -1348,7 +1608,11 @@ class Session {
     // (The tempo-shifted lead-in is let go of once it has been played. A mashup's is in use for as long as
     // the mashup lasts: its voice is still being taken out of it, piece by piece, while it plays)
     if (key) setTimeout(() => this.mixer.dropStretch(key), Math.max(60, plan.kind === "mashup" ? plan.duration + 30 : 0) * 1000);
-    if (prep.voice) {
+    if (prep.voice && prep.sung) {
+      // (never over the singer, who is the transition: eight bars into the new song, with what there is to say by then)
+      const at = (this.pending?.swap !== undefined && plan.kind === "mashup" ? this.mashUntil : t0 + plan.bAt) + 16;
+      if (next.talk?.ready) await this.voiceOver(next, at, at + 1);
+    } else if (prep.voice) {
       // Over a blend the DJ comes in just after the new track does; around a quick handover, a little
       // before the new track lands
       const blend = plan.kind === "blend" && plan.duration > 6;
@@ -1681,6 +1945,7 @@ class Session {
     setStatus({ transition: undefined });
     await this.dropPending();
     this.prep = undefined;
+    this.sungFor = undefined;
     this.awaiting = undefined;
     this.bed = undefined;
     this.mashUntil = 0;
@@ -1804,6 +2069,42 @@ class Session {
     void this.mashup(undefined, true).catch((err) => warn("Mashup mode", err));
   }
 
+  /** Voices taken out a piece at a time, kept in the mixer in sets whose names start with `tag` (every set made is added to `sets`) */
+  private stemShop(tag: string, sets: string[]) {
+    let jobs = 0;
+    const make = async (s: Stems, i: number) => {
+      const began = Date.now();
+      const job = `${tag}j${jobs++}`;
+      const start = s.base + i * STEM_PIECE;
+      // (with what is around it, for the separator to hear: see STEM_MARGIN)
+      const out = await this.mixer.stemOut(job, s.what, start - STEM_MARGIN, start + STEM_PIECE + STEM_MARGIN);
+      await separate(job);
+      const made = await this.mixer.stemIn(job, s.name, s.what, out.from, { skip: start - out.from, keep: STEM_PIECE, index: i, band: s.band });
+      s.level.set(i, made.level);
+      const took = (Date.now() - began) / 1000;
+      piecesTimed = Math.min(30, piecesTimed + 1);
+      pieceSeconds += (took - pieceSeconds) / piecesTimed;
+      s.voice.set(i, made.voice);
+      return made.voice;
+    };
+    /** Makes piece `i` of `s` (unless it is there already, or on its way). Returns how much of each second of it is voice */
+    const pieceOf = (s: Stems, i: number) => {
+      const had = s.voice.get(i);
+      if (had) return Promise.resolve(had);
+      let job = s.making.get(i);
+      if (!job) {
+        job = make(s, i).finally(() => s.making.delete(i));
+        s.making.set(i, job);
+      }
+      return job;
+    };
+    const stems = (name: string, what: Stems["what"], base: number, band: boolean): Stems => {
+      sets.push(name);
+      return { name, what, base, band, voice: new Map(), level: new Map(), making: new Map() };
+    };
+    return { stems, pieceOf };
+  }
+
   async mashup(query?: string, auto = false) {
     if (this.follow || this.stopped) return;
     if (this.mashNext) return setStatus({ note: "The mashup comes with the next song: too little of this one is left" });
@@ -1925,17 +2226,6 @@ class Session {
       // sooner the better: see `hurry` in mashMatch. It used to wait a minute and more for the playing song's own drop)
       const horizon = auto ? 110 : 40;
       const sideA = (from: number): MashSide => ({ period: gridA.period, bar0: gridA.bar0, phrase: gridA.phrase, body: a.introEnd, from, last: endA, sections: a.sections ?? [], kick: gridA.kick, stems: A.name, horizon, hurry: !auto });
-      // (The other song is left with its own ending to play, not joined so late that it is nearly over)
-      // (...and with its beat read at double or half time where that is what brings it within reach of
-      // this one's: a voice at 87 over drum and bass at 174. Its bars are then half or twice as long,
-      // and its phrases start on other ones)
-      const other = (an: Analysis, g: NonNullable<ReturnType<typeof mashGrid>>): MashSide => {
-        const s: MashSide = { period: g.period, bar0: g.bar0, phrase: g.phrase, body: Math.max(an.introEnd, g.bar0), from: 0, last: Math.min(g.last, an.outroStart + 4 * g.period), sections: an.sections ?? [], kick: g.kick };
-        const fold = Math.round(Math.log2(s.period / beat));
-        if (fold === 1) return { ...s, period: s.period / 2, phrase: 2 * s.phrase, every: 8 };
-        if (fold === -1) return { ...s, period: s.period * 2, bar0: s.bar0 + (s.phrase % 2) * 4 * s.period, phrase: (s.phrase - (s.phrase % 2)) / 2, every: 2 };
-        return s;
-      };
       const still = () => !this.stopped && this.current === cur && !this.pending && !this.awaiting;
       // It takes a build of eight bars and a line two bars from the end to land on, and a while to get going: the
       // search (`search`: how long of it is still to come), and what comes after it (see mashLead)
@@ -1955,41 +2245,10 @@ class Session {
       // STEM_PIECE samples from `base` + i pieces on
       const tag = `m${Date.now().toString(36)}`;
       const pieceS = STEM_PIECE / sr;
-      let jobs = 0;
-      type Stems = { name: string; what: { id?: string; key?: string }; base: number; band: boolean; voice: Map<number, number[]>; level: Map<number, number[]>; making: Map<number, Promise<number[]>> };
-      const make = async (s: Stems, i: number) => {
-        const began = Date.now();
-        const job = `${tag}j${jobs++}`;
-        const start = s.base + i * STEM_PIECE;
-        // (with what is around it, for the separator to hear: see STEM_MARGIN)
-        const out = await this.mixer.stemOut(job, s.what, start - STEM_MARGIN, start + STEM_PIECE + STEM_MARGIN);
-        await separate(job);
-        const made = await this.mixer.stemIn(job, s.name, s.what, out.from, { skip: start - out.from, keep: STEM_PIECE, index: i, band: s.band });
-        s.level.set(i, made.level);
-        const took = (Date.now() - began) / 1000;
-        piecesTimed = Math.min(30, piecesTimed + 1);
-        pieceSeconds += (took - pieceSeconds) / piecesTimed;
-        s.voice.set(i, made.voice);
-        return made.voice;
-      };
-      /** Makes piece `i` of `s` (unless it is there already, or on its way). Returns how much of each second of it is voice */
-      const pieceOf = (s: Stems, i: number) => {
-        const had = s.voice.get(i);
-        if (had) return Promise.resolve(had);
-        let job = s.making.get(i);
-        if (!job) {
-          job = make(s, i).finally(() => s.making.delete(i));
-          s.making.set(i, job);
-        }
-        return job;
-      };
+      const { stems, pieceOf } = this.stemShop(tag, sets);
       // The separator does one piece at a time, in the order they are asked for. The pieces of this
       // song that are made ahead give way while others are being waited for
       let waitedFor = 0;
-      const stems = (name: string, what: Stems["what"], base: number, band: boolean): Stems => {
-        sets.push(name);
-        return { name, what, base, band, voice: new Map(), level: new Map(), making: new Map() };
-      };
       // This song's voice, from where the mashup could start at the soonest: the search for the other
       // song is mostly waiting (for TIDAL, for the download), and by the time it is found a good
       // half minute of this one is done. Only its voice is kept: its band is what is left of the song
@@ -2005,21 +2264,8 @@ class Session {
         }
       })().catch((err) => warn("Mashup: couldn't take this song's voice out ahead", err));
       /** This song's pieces for `bars` bars of mashup from `pos` of it */
-      const rangeA = (pos: number, bars: number) => [Math.floor(((pos - ease - 0.25) * sr - A.base) / STEM_PIECE), Math.ceil(((pos + bars * bar + 0.3) * sr - A.base) / STEM_PIECE)] as const;
+      const rangeA = (pos: number, bars: number) => [Math.floor(((pos - Math.max(ease, HOOK_BEATS * beat) - 0.25) * sr - A.base) / STEM_PIECE), Math.ceil(((pos + bars * bar + 0.3) * sr - A.base) / STEM_PIECE)] as const;
 
-      // A stretch counts as sung when the voice is 0.15 of the sound or more in four of every ten seconds.
-      // (That is low for a lead vocal, which is usually over half: but of a processed voice, chopped or
-      // through a vocoder, the separator only gets part, and such a song is still one with a singer.
-      // What comes out faint is brought up where it is used: see the voice's level in the mixer.)
-      const SUNG = 0.15;
-      const sung = (voice: number[]) => voice.filter((v) => v >= SUNG).length / Math.max(1, voice.length) >= 0.4;
-      const tenths = (voice: number[]) => voice.map((v) => Math.min(9, Math.round(v * 10))).join("");
-      // A singer to build a mashup on is more than that: a lead voice, 0.3 of the sound or more in nearly
-      // half of the seconds heard. Vocal chops and samples come out at 0.2 or so, and a mashup made of
-      // those is two instrumentals with what the separator left behind brought up to the level of a
-      // singer (it sounded like it).
-      const LEAD = 0.3;
-      const hasLead = (voice: number[]) => voice.length >= 4 && voice.filter((v) => v >= LEAD).length / voice.length >= 0.45;
       /** Whether this song has such a singer, going by what has been taken out of it so far (undefined: too little to say) */
       const leadHere = () => {
         const known = [...A.voice.values()].flat();
@@ -2083,7 +2329,7 @@ class Session {
           continue;
         }
         // (How well the two go together is judged on the stretch they would actually play together)
-        const fit = await this.mixer.mashMatch(track.id, c.id, sideA(here() + 10 + mashLead(bar) + pre), other(b, gridB), !!query);
+        const fit = await this.mixer.mashMatch(track.id, c.id, sideA(here() + 10 + mashLead(bar) + pre), otherSide(b, gridB, beat), !!query);
         const verdict = fit.ok ? mashVerdict(fit) : undefined;
         log(`Mashup: ${track.title} × ${c.title}: ${describeFit(fit)}${verdict ? `: ${verdict.ok ? "yes" : `no (${verdict.why})`}, quality ${verdict.quality.toFixed(2)}` : ""}`);
         // (A song you named is taken as it comes; one the DJ picks has to be in key and on the beat)
@@ -2196,7 +2442,7 @@ class Session {
         const lead = mashLead(bar);
         const gridB = mashGrid(b);
         if (!gridB) continue;
-        const fit = await this.mixer.mashMatch(track.id, partner.id, sideA(here() + lead + pre), other(b, gridB), !!query, true);
+        const fit = await this.mixer.mashMatch(track.id, partner.id, sideA(here() + lead + pre), otherSide(b, gridB, beat), !!query, true);
         if (!fit.ok) {
           why = fit.why;
           continue;
@@ -2276,27 +2522,7 @@ class Session {
         // whatever voice it has.)
         const leadB = hasLead(heardB);
         const leadA = hasLead(heardA);
-        const share = (voice: number[]) => voice.filter((v) => v >= LEAD).length / Math.max(1, voice.length);
-        // (...and is more of a voice: what the separator takes for one in a song without a singer, the lead of a
-        // synth, comes out a smaller share of the sound than a singer does)
-        const mean = (voice: number[]) => voice.reduce((x, y) => x + y, 0) / Math.max(1, voice.length);
-        const theirs = fit.halves[0] + 0.1 * share(heardB) + 0.3 * mean(heardB);
-        const ours = fit.halves[1] + 0.1 * share(heardA) + 0.3 * mean(heardA);
-        let way: MashWay;
-        let bed: "a" | "b";
-        if (leadA) {
-          way = singsB ? "voice" : "carry";
-          bed = leadB && theirs > ours + 0.05 ? "a" : "b";
-        } else if (leadB) {
-          way = "voice";
-          bed = "a";
-        } else if (query) {
-          way = singsA ? (singsB ? "voice" : "carry") : singsB ? "voice" : "layer";
-          bed = singsA ? "b" : "a";
-        } else {
-          way = "layer";
-          bed = "b";
-        }
+        const { way, bed, theirs, ours } = wayRound(fit, heardA, heardB, !!query);
         log(
           `Mashup: ${partner.title} ${leadB ? "has a singer" : singsB ? "has a voice in it, no singer to speak of" : "doesn't sing"} in its build (voice in each second sampled, in tenths: ${tenths(heardB)}), ${track.title} ${leadA ? "has one" : singsA ? "has a voice in it, no singer" : "doesn't sing"} in its own (${tenths(heardA)})${
             way === "layer" ? "" : `: ${bed === "a" ? `${partner.title}'s voice over ${track.title}'s band` : `${track.title}'s voice over ${partner.title}'s band`}${leadA && leadB ? ` (${(bed === "a" ? theirs : ours).toFixed(2)} against ${(bed === "a" ? ours : theirs).toFixed(2)} the other way round)` : ""}`
@@ -2375,6 +2601,7 @@ class Session {
           bars2: ride,
           // (where the other song's bass was there all along before the line it lands on, it is held back until then)
           hold: way !== "layer" && fit.at.lift < 6,
+          hook: way !== "layer",
           stemsA: A.name,
           stemsB: B.name,
           stems: { seg: STEM_PIECE, a: { base: A.base, from: i0, to: i1 }, b: { base: B.base, from: 0, to: countB } },
