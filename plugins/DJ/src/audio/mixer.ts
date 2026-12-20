@@ -34,6 +34,8 @@ export type MashSide = {
   horizon?: number;
   /** ...and whether it was asked for (and is being waited for): then the sooner its build starts the better, by a lot */
   hurry?: boolean;
+  /** ...and the longest build there is time to make (bars; none: as long as it goes) */
+  most?: number;
   /** ...or whether it is a transition, the other song being the next one: then the later in the playing song the better */
   leave?: boolean;
   /** The other song: the latest place in it to land on (seconds) */
@@ -183,9 +185,11 @@ export type MashArrangement = { halves: "voice" | "bass"; from: number; end: num
 /** How loud a track is, `rate` times a second: its peaks and its average, 0-255 */
 export type Wave = { rate: number; peak: number[]; rms: number[] };
 
-type Reply = { ok: boolean; latency?: number; result?: any; error?: string; gone?: boolean; now: number; running: boolean; decks?: Record<string, { map: MapPoint[]; stopAt: number | null; gain: number }>; level?: number; voice?: number };
+type Reply = { ok: boolean; latency?: number; result?: any; error?: string; gone?: boolean; now: number; running: boolean; decks?: Record<string, { map: MapPoint[]; stopAt: number | null; gain: number }>; level?: number; voice?: number; revived?: { count: number; how: string } };
 
 export class Mixer {
+  /** How often the mixer had to start its audio again by itself, and what it took (see KEPT GOING in mixer.page.js) */
+  revived?: { count: number; how: string };
   private baseNow = 0;
   private basePerf = 0;
   running = false;
@@ -216,6 +220,7 @@ export class Mixer {
       this.basePerf = (sent + received) / 2 + (received - sent) / 4;
       this.running = reply.running;
     }
+    if (reply.revived) this.revived = reply.revived;
     if (reply.level !== undefined) this.level = reply.level;
     if (typeof reply.latency === "number") this.latency = Math.min(0.5, Math.max(0, reply.latency));
     if (reply.voice !== undefined) this.voice = reply.voice;

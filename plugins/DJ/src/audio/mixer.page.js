@@ -222,7 +222,59 @@ registerProcessor("dj-limiter", Limiter);
     limiter.connect(master).connect(ctx.destination);
     limiter.connect(outMeter);
     await ctx.resume();
+    ctx.addEventListener("statechange", () => wanted && ctx.state !== "running" && ctx.state !== "closed" && void ctx.resume().catch(() => {}));
+    lastMoved = performance.now();
+    setInterval(keepGoing, 300);
     return {};
+  };
+
+  // ------------------ KEPT GOING ------------------
+  // The way out can stop by itself: the device is taken away, given to another program alone or reset by its driver, or
+  // the stream to it fails. The clock then stands still with the music on it, and stayed there until somebody pressed
+  // pause and play. So the clock is watched: standing still while it is meant to run, it is started again, and if that
+  // doesn't do it the device is opened afresh.
+  /** The music is meant to be playing (not paused) */
+  let wanted = true;
+  let lastTime = -1;
+  let lastMoved = 0;
+  let revivedAt = 0;
+  let reopening = false;
+  /** How often the clock had to be started again, and what it took (for the log) */
+  const revived = { count: 0, how: "" };
+  const keepGoing = () => {
+    const wall = performance.now();
+    if (!wanted || reopening || ctx.state === "closed" || ctx.currentTime !== lastTime) {
+      lastTime = ctx.currentTime;
+      lastMoved = wall;
+      return;
+    }
+    const still = wall - lastMoved;
+    if (still < 900 || wall - revivedAt < 1500) return;
+    revivedAt = wall;
+    revived.count++;
+    if (still < 2300) {
+      revived.how = `started again (it was ${ctx.state})`;
+      void ctx.resume().catch(() => {});
+      return;
+    }
+    revived.how = `device opened afresh (it was ${ctx.state})`;
+    void reopen(typeof ctx.sinkId === "string" ? ctx.sinkId : "");
+  };
+  /** The connection to the device, closed and made again; the system's default where that one is gone */
+  const reopen = async (id) => {
+    if (reopening) return;
+    reopening = true;
+    const within = (p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("no answer")), 2500))]);
+    try {
+      if (typeof ctx.setSinkId === "function") {
+        await within(ctx.setSinkId({ type: "none" })).catch(() => {});
+        await within(ctx.setSinkId(id)).catch(() => within(ctx.setSinkId("")));
+      }
+      if (wanted) await within(ctx.resume());
+    } catch {
+    } finally {
+      reopening = false;
+    }
   };
 
   const rms = (an) => {
@@ -2139,11 +2191,13 @@ registerProcessor("dj-limiter", Limiter);
     // (a build of eight bars is over in a quarter of a minute: where the playing song's singer keeps going and the
     // notes of the two still go together, it runs on for twenty-four or thirty-two, and the singer rides on over the
     // other song's drop for up to sixteen more)
-    const BUILDS = [32, 24, 16, 8];
-    const RIDES = [16, 8];
+    // (What counts for whoever listens is seconds, not bars: eight bars of a quick song are over in twelve seconds. Up to
+    // forty-eight bars where they are short ones. A transition into the next song keeps to thirty-two)
+    const BUILDS = [48, 40, 32, 24, 16, 8].filter((n) => n <= (A.most || 48) && (n <= 32 || (!A.leave && n * barA <= 75)));
+    const RIDES = A.leave ? [16, 8] : [32, 24, 16, 8].filter((n) => n <= 16 || n * barA <= 60);
     /** The bars kept around a landing: this many before it (the longest build), and this many after (the longest ride) */
-    const BEFORE = 32;
-    const AFTER = 16;
+    const BEFORE = 48;
+    const AFTER = 32;
     const TAIL = 45; // seconds of B that are left for it alone after it has landed
     const HORIZON = A.horizon || 100;
 
@@ -2169,12 +2223,16 @@ registerProcessor("dj-limiter", Limiter);
       // bars leaves the listener in a break before the song has had its say)
       const under = Math.min(dBOf(after, full.bb), dBOf(Math.min(meanOf(near8, 8, 10, "et"), meanOf(near8, 8, 16, "et")), full.bt) + 1, dBOf(meanOf(near8, 16, 24, "eb"), full.bb) + 2);
       if (under < -4.5) return;
+      // (and no hole in it: a song that lands and is nearly gone two bars on is heard as the volume going down just as the
+      // mashup ends. The quietest two bars of the sixteen after the line)
+      let hole = 0;
+      for (let x = 8; x < 23; x++) hole = Math.min(hole, dBOf(meanOf(near8, x, x + 2, "eb") + meanOf(near8, x, x + 2, "et"), full.bb + full.bt));
       if (kind === "section") {
         if (lift >= 6) kind = "drop";
         else if (change < 8) return;
       }
       const near = landsB.findIndex((l) => Math.abs(l.t - t) < 2 * barB);
-      const land = { t, kind, lift: Math.max(-6, Math.min(24, lift)), under: Math.min(0, under) };
+      const land = { t, kind, lift: Math.max(-6, Math.min(24, lift)), under: Math.min(0, under), hole: Math.max(-20, hole) };
       if (near < 0) landsB.push(land);
       else if (land.kind === "drop" && (landsB[near].kind !== "drop" || land.lift > landsB[near].lift)) landsB[near] = land;
     };
@@ -2230,7 +2288,7 @@ registerProcessor("dj-limiter", Limiter);
       return known >= 0.5 * (t1 - t0) ? sung / known : undefined;
     };
 
-    // The bars around a landing: BEFORE before it (the build is the last 8 to 32 of those) and AFTER after it. Bar
+    // The bars around a landing: BEFORE before it (the build is the last 8 to 48 of those) and AFTER after it. Bar
     // L is the landing's; the 24 from L - 16 to L + 8 are the ones the key is judged on, whatever the build
     const around = (p, t, barLen) => barsOf(p, t - BEFORE * barLen, barLen, BEFORE + AFTER);
     const L = BEFORE;
@@ -2324,6 +2382,23 @@ registerProcessor("dj-limiter", Limiter);
     // singer in A's build, where that is known; and the sooner the better.
     const KIND_A = { drop: 0.22, section: 0.12, phrase: 0.05, half: -0.08 };
     const lengthOf = (land, n, sung) => {
+      // (under half a minute of build is short, whatever it is made of)
+      if (!A.leave) {
+        let v = -0.5 * Math.max(0, 1 - (n * barA) / 32);
+        for (let k = n; k > 8; k -= 8) {
+          const s = sung !== undefined && sung < 0.15 ? undefined : sungA(land - k * barA, land - (k - 8) * barA);
+          // (where this song's singer rests, the other's takes over if it has one there: see the build's blocks)
+          v += s === undefined ? 0.04 : s >= 0.4 ? 0.055 : -0.06;
+        }
+        // (bars before its singer comes in are no start: they are waited through like any others, and a bit worse)
+        if (sung !== undefined && sung >= 0.15)
+          for (let k = n; k > 8; k -= 8) {
+            const s = sungA(land - k * barA, land - (k - 8) * barA);
+            if (s === undefined || s >= 0.35) break;
+            v -= (A.hurry ? 0.25 : 0.05) + 0.06;
+          }
+        return v;
+      }
       let v = 0;
       for (let k = n; k > 8; k -= 8) {
         if (sung !== undefined && sung < 0.15) {
@@ -2356,6 +2431,7 @@ registerProcessor("dj-limiter", Limiter);
             KIND_B[lb.kind] +
             (lb.kind === "drop" ? 0.012 * Math.min(18, lb.lift) : 0) +
             0.04 * lb.under +
+            0.03 * Math.min(0, lb.hole + 6) +
             (sung === undefined ? 0 : sung >= 0.5 ? 0.2 : sung >= 0.25 ? 0.05 : -0.1) +
             // (longer is better, where the singer is there for it: a mashup is heard for as long as its build lasts.
             // Each eight bars it starts earlier than the last eight counts for it where this song's singer sings in
@@ -2365,11 +2441,12 @@ registerProcessor("dj-limiter", Limiter);
             lengthOf(la.t, n, sung) -
             // (the sooner the better: a mashup you asked for is waited for from the moment you asked, so there
             // every bar of waiting for the build to start counts for a lot, and a drop a minute away loses to a
-            // phrase line now; one the DJ plays of its own accord can wait for the better line. A build longer than
-            // sixteen bars is not counted as starting sooner for it: it is longer for being good, see lengthOf)
+            // phrase line now; one the DJ plays of its own accord can wait for the better line. What is counted is when
+            // it starts, not when it lands: counted from the landing, every eight bars more of build cost as much as eight
+            // bars more of waiting, and nearly every mashup came out at eight)
             // (A.leave: it is the transition into the next song. What is lost is the rest of this one, so the later the better, and
             // the start of the other, so the earlier in that the better)
-            (A.leave ? (0.12 * (lastLand - la.t)) / 60 : A.hurry ? (0.25 * Math.max(0, la.t - Math.min(n, 16) * barA - A.from)) / (8 * barA) : (0.05 * (la.t - firstLand)) / (8 * barA)) -
+            (A.leave ? (0.12 * (lastLand - la.t)) / 60 : ((A.hurry ? 0.25 : 0.05) * Math.max(0, la.t - n * barA - A.from)) / (8 * barA)) -
             ((A.leave ? 0.1 : 0.01) * lb.t) / 60;
           for (const way of ways) {
             const build = sameNotes(WA, WB, L - n, L, way.k);
@@ -2378,7 +2455,8 @@ registerProcessor("dj-limiter", Limiter);
             const s1 = half(WA, WB, L - n, L + 8, way.k, true);
             const s2 = half(WA, WB, L - n, L + 8, way.k, false);
             const fit = (s1 + s2) / 2;
-            const score = notes + 0.4 * fit + place - 0.03 * Math.abs(way.k) - 3 * Math.abs(way.joins) - 0.004 * Math.max(0, Math.abs(way.off) - 3) - (way.voice ? 0.01 + 0.0002 * Math.abs(way.voice) : 0);
+            // (a longer build is no gain if it is the part that doesn't go together: see mashVerdict in session.ts)
+            const score = notes - (A.leave ? 0 : 5 * Math.max(0, 0.68 - notes)) + 0.4 * fit + place - 0.03 * Math.abs(way.k) - 3 * Math.abs(way.joins) - 0.004 * Math.max(0, Math.abs(way.off) - 3) - (way.voice ? 0.01 + 0.0002 * Math.abs(way.voice) : 0);
             const seen = byWay.get(way);
             if (!seen || notes > seen.notes) byWay.set(way, { notes, fit });
             if (!best || score > best.score) best = { score, notes, build, wide, fit, s1, s2, la, lb, n, way, WA, WB, sung, place };
@@ -2408,6 +2486,11 @@ registerProcessor("dj-limiter", Limiter);
     let ride = 0;
     for (const r of RIDES) {
       const notesR = sameNotes(WA, WB, L, L + r, way.k);
+      // (and where it leaves, the other song has to be in full swing: leaving it on the line it goes into a break of its own,
+      // both were gone at once, and it was heard as the volume dropping as the mashup ended)
+      const then = barsOf(pb, lb.t + r * barB, barB, 8);
+      const left = Math.min(...[0, 2, 4].map((x) => dBOf(meanOf(then, x, x + 2, "eb") + meanOf(then, x, x + 2, "et"), full.bb + full.bt)));
+      if (!A.leave && left < -5) continue;
       if (A.last - la.t >= (r + 2) * barA && B.last - lb.t >= TAIL + r * barB && notesR >= 0.5) {
         ride = r;
         rideNotes = notesR;
@@ -3177,11 +3260,10 @@ registerProcessor("dj-limiter", Limiter);
       }
       const current = typeof ctx.sinkId === "string" ? ctx.sinkId : "";
       if (id === current && !reopen) return { sink: label, changed: false };
-      const wasRunning = ctx.state === "running";
       if (id === current) await ctx.setSinkId({ type: "none" });
       await ctx.setSinkId(id);
       // (a change of device leaves the context suspended: the clock would stand still)
-      if (wasRunning && ctx.state !== "running") await ctx.resume();
+      if (wanted && ctx.state !== "running") void ctx.resume().catch(() => {});
       return { sink: label, changed: true };
     },
     /** How loud the DJ's voice is, on top of its usual level (percent) */
@@ -3190,8 +3272,20 @@ registerProcessor("dj-limiter", Limiter);
       voiceTrim.gain.setTargetAtTime(v, ctx.currentTime, 0.03);
       return {};
     },
-    suspend: async () => (ctx.state === "running" && (await ctx.suspend()), {}),
-    resume: async () => (ctx.state !== "running" && (await ctx.resume()), {}),
+    // (a resume that comes while a suspend is still under way is the one that counts, whatever the state says then)
+    suspend: async () => {
+      wanted = false;
+      await ctx.suspend();
+      if (wanted) void ctx.resume().catch(() => {});
+      return {};
+    },
+    // (not waited for: with the device gone it may never be answered, see KEPT GOING)
+    resume: async () => {
+      wanted = true;
+      lastMoved = performance.now();
+      void ctx.resume().catch(() => {});
+      return {};
+    },
 
     /** Starts a deck on its own with a short fade-in */
     startAlone: ({ deck, track, pos, when, fade }) => {
@@ -3529,6 +3623,7 @@ registerProcessor("dj-limiter", Limiter);
         const ta = tracks.get(a.trackId);
         const tb = tracks.get(b.trackId);
         const SUNG = 0.15;
+        const TOO_MUCH = 0.55;
         const VOICE_OVER_BAND = 0.55;
         const UNDER_A_VOICE = 0.85; // a band with the other song's singer over it sits a little lower
         const UNDER_A_RIDE = 0.92; // ...and a drop with a singer riding on it, less so
@@ -3656,7 +3751,9 @@ registerProcessor("dj-limiter", Limiter);
           const set = stemSets.get(name);
           let known = 0;
           let sung = 0;
+          let shares = 0;
           const levels = [];
+          const near = [];
           if (set) {
             for (const p of set.pieces.values()) {
               if (!p.share) continue;
@@ -3665,12 +3762,24 @@ registerProcessor("dj-limiter", Limiter);
                 const at = frameOf(p.from + j * sr) / sr;
                 if (at < T - 1 || at > T + reach) continue;
                 known++;
-                if (p.share[j] >= SUNG) sung++;
+                shares += p.share[j];
+                if (p.share[j] >= SUNG) {
+                  sung++;
+                  near.push(p.level[j]);
+                }
               }
             }
           }
+          near.sort((x, y) => x - y);
           levels.sort((x, y) => x - y);
-          return { known, sung, level: levels.length ? levels[levels.length >> 1] : 0 };
+          return {
+            known,
+            sung,
+            share: known ? shares / known : 0,
+            // (how loud the voice is in its song; where it sings out here, a chorus against its verses, most of the way to that:
+            // set by the song alone it stood over the build louder than the drop that followed)
+            level: levels.length ? Math.max(levels[levels.length >> 1], near.length >= 3 ? 0.85 * near[near.length >> 1] : 0) : 0,
+          };
         };
         const hintA = plan.sings ? plan.sings.a : undefined;
         const hintB = plan.sings ? plan.sings.b : undefined;
@@ -3685,6 +3794,9 @@ registerProcessor("dj-limiter", Limiter);
          * down with it, part of the way, so the build stays a build and the drop has somewhere to land.
          */
         const liftOf = (level, own, other, rel = 1) => (level > 0 && own && other ? Math.max(0.35, Math.min(2, (VOICE_OVER_BAND * other.loud * other.gain * Math.max(0.6, Math.min(1, rel))) / (level * own.gain))) : 1);
+        /** How loud a voice of that level may be over the build so that it isn't louder than the drop it leads to: the other song's first eight bars from the line on, but for their bass */
+        const dropB = tb && tb.buffer ? thinLevel(tb.buffer, (plan.bStart + (Tland - t0) * (plan.speed || 1)) * tb.buffer.sampleRate, 8 * bar * tb.buffer.sampleRate) : 0;
+        const upTo = (level, lift) => (plan.hook && dropB > 0 && level > 0 && ta ? Math.max(0.65 * lift, Math.min(lift, (0.95 * dropB * tb.gain) / (level * ta.gain))) : lift);
         /** How loud a stretch of a track is against the track in full swing (1: as loud; a build or a break is less) */
         const swingOf = (t, pos, seconds) => {
           const buffer = t && t.buffer;
@@ -3916,7 +4028,7 @@ registerProcessor("dj-limiter", Limiter);
           } else if (h.sa) {
             // this song's singer over the other song's band
             const swing = swingB(T);
-            const lift = liftOf(h.ha.level, ta, tb, under(swing));
+            const lift = upTo(h.ha.level, liftOf(h.ha.level, ta, tb, under(swing)));
             lifted = Math.max(lifted, lift);
             next.va = lift;
             next.ha = VOICE_FROM;
@@ -3935,9 +4047,11 @@ registerProcessor("dj-limiter", Limiter);
         for (let k = 0; k < nBuild; k++) steps.push({ T: T1 + k * per * bar, lead: D, what: "build", k });
         steps.push({ T: Tland - windUp, lead: 0.2, what: "wind" });
         steps.push({ T: Tland, lead: beat + 0.2, what: "land" });
+        for (let k = per; k < rideBars; k += per) steps.push({ T: Tland + k * bar, lead: beat + 0.2, what: "ride" });
         if (rideBars) steps.push({ T: Tlast, lead: beat + 0.2, what: "leave" });
         steps.sort((x, y) => x.T - x.lead - (y.T - y.lead));
         let riding = false;
+        let holding = false; // (the other song's singer is kept out of it meanwhile)
         let wound = false;
         let chopped = 0; // (the level this song's voice had when its word took over from it, see "wind")
         const decide = (i) => {
@@ -3948,6 +4062,13 @@ registerProcessor("dj-limiter", Limiter);
             // (a song that had no singer when the mashup was set is not waited for: its pieces are only made when there is time)
             if (step.k > 0 && Math.min(hintA === false ? Infinity : coverOf(feedA, (f) => f - zeroA, T), feedB ? coverOf(feedB, (f) => f - first + startB, T) : Infinity) < T + 1.5) return wrapUp(T, step.k);
             const h = heard(T);
+            // (The singer of this build rests here and the other one sings: it goes on the other way round rather than with
+            // one band on its own, which is no mashup)
+            if (step.k > 0 && both && (bed === "b" ? !h.sa && h.sb : !h.sb && h.sa)) {
+              bed = bed === "a" ? "b" : "a";
+              told.bed = bed;
+              said.push("the singers take turns");
+            }
             const { next, what } = blockOf(h, T);
             // (the other band is come to over the bar the other song has been running for at the start; a
             // singer who rests is let finish the line)
@@ -3958,8 +4079,9 @@ registerProcessor("dj-limiter", Limiter);
             // The build is wound up: the band that is about to go is thinned from below (this song's, under
             // the other's singer; or the other song's own, where its bass is being held back for the line)
             wound = true;
-            if (now.band === "a") wind(a, Tland, 500);
-            else if (holdBass) wind(b, Tland, 320);
+            // (not so far that it is the volume going down that is heard: up to 500 Hz it lost half of its level)
+            if (now.band === "a") wind(a, Tland, plan.hook ? 240 : 500);
+            else if (holdBass) wind(b, Tland, plan.hook ? 190 : 320);
             // The last bar before the line. Where the other song has no build of its own it is given one, and where it goes
             // quiet, as many do, something carries the beat over: air rising into the line, and this song's singer, on
             // their own for the last two beats if they are singing, or else their word struck faster and faster
@@ -3999,6 +4121,25 @@ registerProcessor("dj-limiter", Limiter);
                   said.push(`${onA ? "B" : "A"}'s word struck faster and faster into the line`);
                 }
               }
+              // Whatever the song does there, the level is held up to the line: beat by beat, a band that goes quiet is brought
+              // up, by 8 dB at the most. (Songs take a bar's breath before their own drop; under a mashup that has
+              // been going at full tilt it was heard as the sound dropping out and coming back)
+              const key = onA ? "fa" : "fb";
+              if (now[key] > 0) {
+                const g = (onA ? a : b).fader.gain;
+                const f0 = now[key];
+                const beats = Math.round(windUp / beat);
+                for (let k = 0; k < beats; k++) {
+                  const at = Tland - (beats - k) * beat;
+                  if (at < ctx.currentTime + 0.05) continue;
+                  const w = swing(at, at + beat) * (onA || holdBass ? 0.8 : 1);
+                  const f = w > 0.03 ? Math.max(f0, Math.min(2.5 * f0, (0.72 * f0) / w)) : now[key];
+                  if (Math.abs(f - now[key]) < 0.02) continue;
+                  g.setValueAtTime(now[key], at - 0.03);
+                  g.linearRampToValueAtTime(f, at + 0.01);
+                  now[key] = f;
+                }
+              }
             }
           } else if (step.what === "land") {
             // The landing. This song's singer rides on over the other song's drop if it is still singing
@@ -4010,18 +4151,23 @@ registerProcessor("dj-limiter", Limiter);
             // (It used to be the end of the mashup there and then: the singer the build was made of, gone, as it was
             // going best.)
             const holdB = both && h.sb;
+            // (for as long as it sings, up to rideBars: whether it goes on is looked at again every eight bars)
+            const first8 = Math.min(per, rideBars) * bar;
             riding =
               rideBars > 0 &&
-              now.band === "b" &&
               h.ha.known >= 3 &&
               h.sa &&
-              coverOf(feedA, (f) => f - zeroA, T) >= T + 0.6 * rideBars * bar &&
-              (!holdB || coverOf(feedB, (f) => f - first + startB, T) >= T + rideBars * bar);
+              // (where what would be held out is most of that song, its lead as much as its singer, there is no drop
+              // left without it: it landed 7 dB down)
+              !(holdB && h.hb.share > TOO_MUCH) &&
+              coverOf(feedA, (f) => f - zeroA, T) >= T + 0.6 * first8 &&
+              (!holdB || coverOf(feedB, (f) => f - first + startB, T) >= T + 0.8 * first8);
             if (riding) {
               const lift = liftOf(h.ha.level, ta, tb);
+              holding = holdB;
               go(T, { ...WHOLE_B, ...(holdB ? { vb: 0, wb: 0 } : {}), fb: UNDER_A_RIDE, va: lift, ha: VOICE_FROM }, QUICK, false, true);
-              said.push(`B lands; ${rideBars} bars A's voice over B's drop${holdB ? " (B's singer held out)" : ""}`);
-              tell(T, Tlast, { ...WHOLE_B, va: lift }, "A's voice over B's drop", h);
+              said.push(`B lands; up to ${rideBars} bars A's voice over B's drop${holdB ? " (B's singer held out)" : ""}`);
+              tell(T, T + first8, { ...WHOLE_B, ...(holdB ? { vb: 0, wb: 0 } : {}), va: lift }, "A's voice over B's drop", h);
             } else {
               // (the hook, struck over the first bars of the drop, where the other song leaves room for it)
               const struck = plan.hook && now.band === "b" && (now.va > 0 || chopped) && !h.sb ? stabs({ deck: b, name: plan.stemsA, zero: zeroA, T, beat, cents, level: liftOf(h.ha.level, ta, tb) }) : 0;
@@ -4031,6 +4177,16 @@ registerProcessor("dj-limiter", Limiter);
               endAt(T);
             }
           } else if (riding) {
+            if (step.what === "ride") {
+              const h = heard(T);
+              // (on it goes while this song's singer sings; where the other's comes in, not held out so far, it is theirs)
+              if (h.ha.known >= 3 && h.sa && (holding || !both || !h.sb) && coverOf(feedA, (f) => f - zeroA, T) >= T + 0.6 * per * bar && (!holding || coverOf(feedB, (f) => f - first + startB, T) >= T + 0.8 * per * bar)) {
+                said.push(`${per} bars more`);
+                tell(T, Math.min(Tlast, T + per * bar), { ...WHOLE_B, ...(holding ? { vb: 0, wb: 0 } : {}), va: now.va }, "A's voice over B's drop", h);
+                return;
+              }
+              over = true;
+            }
             echoOut(T);
             go(T, WHOLE_B, QUICK, false, true);
             said.push("A's voice leaves");
@@ -4598,6 +4754,7 @@ registerProcessor("dj-limiter", Limiter);
           // How long after being scheduled a sample is actually heard
           latency: ctx ? (ctx.outputLatency || 0) + (ctx.baseLatency || 0) + limiterDelay : 0,
           decks: deckInfo,
+          revived: revived.count ? revived : undefined,
           level: outMeter ? rms(outMeter) : 0,
           voice: voiceMeter && voices.size ? Math.min(1, rms(voiceMeter) * 3.2) : 0,
         });

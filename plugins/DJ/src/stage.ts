@@ -1870,7 +1870,11 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
           const text = `Voices taken out: ${parts.join(" · ")} pieces${Number.isFinite(ahead) ? ` · ${ahead.toFixed(1)} s ahead` : ""}${feeds.some((f) => f.missed) ? ` · ${feeds.reduce((n, f) => n + f.missed, 0)} done without` : ""}`;
           g.textAlign = "right";
           g.fillStyle = "#afafb6";
-          g.fillText(text, W - 4, tempoH ? 14 : lanesTop - 30);
+          // (the tempo line runs through here while the tempo is up: it makes way for the words)
+          const ty = tempoH ? 14 : lanesTop - 30;
+          const tw = g.measureText(text).width;
+          g.clearRect(W - 4 - tw - 6, ty - 13, tw + 10, 18);
+          g.fillText(text, W - 4, ty);
         }
       } else if (mashing) {
         marks.push({ at: tr!.start, label: d?.way === "carry" ? "Voice over the other band" : d?.way === "layer" ? "Build on top" : "Voice over the band", strong: true });

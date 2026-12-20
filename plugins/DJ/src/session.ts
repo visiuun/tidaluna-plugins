@@ -1180,6 +1180,7 @@ class Session {
 
   private async step() {
     await this.mixer.status().catch(() => {});
+    this.keepPlaying();
     if (this.mixer.gone) {
       // Whatever happened to it, the sound goes straight back to TIDAL's own player: never silence
       this.link.release();
@@ -1961,6 +1962,23 @@ class Session {
     this.nextSeekAt = Date.now() + 3000;
   }
 
+  private revivals = 0;
+  private stoodFrom = 0;
+  /** TIDAL plays and the mixer doesn't (the two went past each other, or its audio stopped by itself): it is told again */
+  private keepPlaying() {
+    const r = this.mixer.revived;
+    if (r && r.count !== this.revivals) {
+      this.revivals = r.count;
+      log(`The audio had stopped by itself: ${r.how} (${r.count} so far)`);
+    }
+    if (this.mixer.running || !this.link.playing || this.pausedAt || this.opening || this.stopped || this.mixer.gone) return void (this.stoodFrom = 0);
+    this.stoodFrom ||= Date.now();
+    if (Date.now() - this.stoodFrom < 1200) return;
+    this.stoodFrom = Date.now();
+    log("TIDAL plays and the mixer stands still: started again");
+    this.mixer.resume().catch(() => {});
+  }
+
   private onPlaying(playing: boolean) {
     if (this.opening || this.stopped) return;
     if (playing) {
@@ -2420,9 +2438,11 @@ class Session {
       // it). One the DJ picked itself should have a singer in one of the two: if this song has none
       // and the other doesn't either, the next best is tried, and only when none of them sings is it
       // the best one after all, the two bands on top of each other.
-      const tries = [...picks.map((pick) => ({ pick, plain: !!query || picks.length === 1 })), ...(query || picks.length < 2 ? [] : [{ pick: picks[0], plain: true }])];
+      // (`most`: tried again with a shorter build, the voices for the longer one not being there in time)
+      const tries: { pick: Pick; plain: boolean; most?: number }[] = [...picks.map((pick) => ({ pick, plain: !!query || picks.length === 1 })), ...(query || picks.length < 2 ? [] : [{ pick: picks[0], plain: true }])];
       const failed = new Set<Pick>();
-      for (const { pick, plain } of tries) {
+      for (let n = 0; n < tries.length; n++) {
+        const { pick, plain, most } = tries[n];
         if (failed.has(pick)) continue;
         if (!still()) return movedOn();
         // (the search is over: what is left to come is what comes after it)
@@ -2442,7 +2462,7 @@ class Session {
         const lead = mashLead(bar);
         const gridB = mashGrid(b);
         if (!gridB) continue;
-        const fit = await this.mixer.mashMatch(track.id, partner.id, sideA(here() + lead + pre), otherSide(b, gridB, beat), !!query, true);
+        const fit = await this.mixer.mashMatch(track.id, partner.id, { ...sideA(here() + lead + pre), most }, otherSide(b, gridB, beat), !!query, true);
         if (!fit.ok) {
           why = fit.why;
           continue;
@@ -2455,7 +2475,7 @@ class Session {
           failed.add(pick);
           continue;
         }
-        // (the build, and the eight bars this song's singer may ride on for over the other's drop)
+        // (the build, and the bars this song's singer may ride on for over the other's drop)
         const whole = fit.bars1 + fit.bars2;
         const hold = pre + whole * bar;
         const x0 = Math.round((fit.bPos - pre * fit.speed) * sr);
@@ -2469,7 +2489,7 @@ class Session {
         if (!still()) return movedOn();
         // The other song from where it starts (unheard, a bar early) to just past where this one has
         // gone: at this song's tempo already, so its voice comes out ready to be sung over it
-        const B = stems(`${tag}b${tries.findIndex((t) => t.pick === pick && t.plain === plain)}`, stretchKey ? { key: stretchKey } : { id: partner.id }, stretchKey ? 0 : x0, true);
+        const B = stems(`${tag}b${n}`, stretchKey ? { key: stretchKey } : { id: partner.id }, stretchKey ? 0 : x0, true);
         const allB = Math.ceil(((hold + 1) * sr) / STEM_PIECE);
         // The singer that rides on the other song's band is moved into that band's key, alone (see the ways
         // in mashMatch): the other song's by that much, this song's as far the other way
@@ -2522,7 +2542,15 @@ class Session {
         // whatever voice it has.)
         const leadB = hasLead(heardB);
         const leadA = hasLead(heardA);
-        const { way, bed, theirs, ours } = wayRound(fit, heardA, heardB, !!query);
+        const { way, bed: round, theirs, ours } = wayRound(fit, heardA, heardB, !!query);
+        // (it starts with the one who sings first: from then on the two take turns where one rests, see the transition)
+        const first = (s: Stems, from: number) => {
+          const heard = [...s.voice].flatMap(([i, v]) => v.filter((_, k) => { const t = (s.base + i * STEM_PIECE) / sr + k; return t >= from - 0.5 && t < from + 8 * bar - 1; })); // prettier-ignore
+          return heard.length >= 4 ? sung(heard) : undefined;
+        };
+        const firstA = first(A, fit.aPos);
+        const firstB = first(B, B.base / sr + pre);
+        const bed = way !== "voice" ? round : round === "b" && firstA === false && firstB ? "a" : round === "a" && firstB === false && firstA ? "b" : round;
         log(
           `Mashup: ${partner.title} ${leadB ? "has a singer" : singsB ? "has a voice in it, no singer to speak of" : "doesn't sing"} in its build (voice in each second sampled, in tenths: ${tenths(heardB)}), ${track.title} ${leadA ? "has one" : singsA ? "has a voice in it, no singer" : "doesn't sing"} in its own (${tenths(heardA)})${
             way === "layer" ? "" : `: ${bed === "a" ? `${partner.title}'s voice over ${track.title}'s band` : `${track.title}'s voice over ${partner.title}'s band`}${leadA && leadB ? ` (${(bed === "a" ? theirs : ours).toFixed(2)} against ${(bed === "a" ? ours : theirs).toFixed(2)} the other way round)` : ""}`
@@ -2539,24 +2567,27 @@ class Session {
           continue;
         }
 
-        // How long it is: the build, and, where this song's singer is the one riding, the eight bars it may
-        // ride on for over the other's drop (whether it does is decided on the line, by whether it is still
-        // singing there: see the transition). The pieces have to be there for all of it; if they can only
-        // be for the build, it is the build.
+        // How long it is: the build, and the bars this song's singer may ride on for over the other's drop, whichever
+        // of the two sang the build (whether it does, and for how long, is decided as it goes, by whether it is
+        // singing there: see the transition). The pieces have to be there for all of it; if they can only be for a
+        // part of it, it is that part.
         const aPos = fit.aPos;
         const build = fit.bars1;
-        let ride = way !== "layer" && bed === "b" ? fit.bars2 : 0;
+        let ride = way === "layer" || (bed === "a" && !singsA) ? 0 : fit.bars2;
         if (reach(aPos) < 1.5) {
           leave();
           why = "ending";
           continue;
         }
         let need = needsFor(aPos, build + ride, way, singsA, B);
-        if (ride && affordable(need, reach(aPos), build + ride) < build + ride) {
-          ride = 0;
-          need = needsFor(aPos, build, way, singsA, B);
+        while (ride && affordable(need, reach(aPos), build + ride) < build + ride) {
+          ride -= 8;
+          need = needsFor(aPos, build + ride, way, singsA, B);
         }
-        if (affordable(need, reach(aPos), build) < build) {
+        const inTime = affordable(need, reach(aPos), build);
+        if (inTime < build) {
+          // (a shorter one then, next)
+          if (inTime >= 8) tries.splice(n + 1, 0, { pick, plain, most: inTime });
           log(`Mashup: the voices of ${track.title} × ${partner.title} can't be taken out in time for where it would land (${pieceSeconds.toFixed(1)}s a piece)`);
           leave();
           why = "ending";
