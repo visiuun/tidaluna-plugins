@@ -10,7 +10,7 @@ export type MashWay = "voice" | "carry" | "layer";
  *   brake: slowed to a stop like a record  spin: spun backwards
  *   roll: its last beat repeated, in halves, then quarters, then eighths
  *   gate: chopped on and off in time       echo: cut on the line, its last beat ringing on over the new track
- *   wash: into a reverb that rings on      stutter: echoed out a beat early, and the new track's first hit taps its way in
+ *   wash: into a reverb that rings on      stutter: no longer picked (it sounded bad); kept so older plans still read
  *   hook: its singer's word struck on the beat, then the line it starts sung with no band under it, and the new track lands on
  *         the end of that line. Takes the voice taken out of the track (see planHook): never picked by the planner itself
  */
@@ -249,8 +249,6 @@ const drop = ({ aCut, room, longest, pA, pB, bStart, recent, want, where, hotA, 
   // A brake takes about as long as a record does to stop, and so does spinning one back
   const short = pA < 0.6 ? 2 : 1;
   const fits = (beats: number) => (beats * pA <= room ? beats : 0);
-  // (a stutter: the outgoing track is echoed out a beat or two before the line, and the new one's first beat fills the last of them)
-  const before = pB <= pA * 1.05 ? 1 : 2;
   const length: Record<Move, number> = {
     sweep: long,
     muffle: long,
@@ -260,14 +258,15 @@ const drop = ({ aCut, room, longest, pA, pB, bStart, recent, want, where, hotA, 
     brake: fits(short),
     spin: hotA ? fits(short) : 0,
     echo: fits(1),
-    stutter: hotB && kickB && pB <= 0.75 ? fits(before + 1) : 0,
+    // (no longer picked: it sounded bad)
+    stutter: 0,
     hook: 0,
   };
   const up = pB < pA;
   let order: Move[];
-  if (hotA && hotB) order = up ? ["roll", "echo", "gate", "spin", "sweep", "stutter", "muffle", "brake", "wash"] : ["spin", "echo", "brake", "roll", "muffle", "stutter", "gate", "sweep", "wash"];
+  if (hotA && hotB) order = up ? ["roll", "echo", "gate", "spin", "sweep", "muffle", "brake", "wash"] : ["spin", "echo", "brake", "roll", "muffle", "gate", "sweep", "wash"];
   else if (hotA) order = up ? ["echo", "wash", "sweep", "spin", "muffle", "brake"] : ["echo", "brake", "wash", "muffle", "spin", "sweep"];
-  else if (hotB) order = up ? ["sweep", "echo", "stutter", "wash", "muffle", "brake"] : ["muffle", "echo", "stutter", "brake", "wash", "sweep"];
+  else if (hotB) order = up ? ["sweep", "echo", "wash", "muffle", "brake"] : ["muffle", "echo", "brake", "wash", "sweep"];
   else order = up ? ["wash", "echo", "sweep", "muffle", "brake"] : ["wash", "echo", "muffle", "brake", "sweep"];
   const move =
     want?.move && length[want.move] > 0
@@ -289,7 +288,7 @@ const drop = ({ aCut, room, longest, pA, pB, bStart, recent, want, where, hotA, 
     brake: `record brake ${over}`,
     spin: `spun back ${over}`,
     echo: "cut with an echo",
-    stutter: `echoed out ${before} beat${before > 1 ? "s" : ""} early, the new track tapping its way in`,
+    stutter: "",
     hook: "",
   };
   return { kind: "drop", move, aStart: aCut - L, duration: L, bStart, bAt: L, swapAt: L, beats, period: pA, periodB: pB, note: `${how[move]}, new track lands on ${where}, ${(60 / pA).toFixed(1)} → ${(60 / pB).toFixed(1)} BPM` };
