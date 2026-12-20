@@ -364,6 +364,41 @@ export const cloudSpeak = async (apiKey: string, text: string, voice: string, st
   return { rate: 24000, pcm: Buffer.from(await res.arrayBuffer()).toString("base64") };
 };
 
+// ------------------ FISH AUDIO VOICE (optional) ------------------
+// With your own Fish Audio key the lines are read by a Fish Audio voice: one of theirs or one cloned there, by its id.
+// On its free model (s3-pro-free: free, under fair-use limits Fish Audio doesn't give in numbers), and where that one is
+// refused, the same model paid for (s3-pro, $15 a million bytes of text, about 12 hours of speech). Not where the paid
+// one would be refused too: a key or voice that isn't right, a line it can't read, or too many asked for at once (that
+// limit is the whole team's). Refused once, the free one isn't asked again for half an hour, so a line isn't asked for
+// twice every time. Only the text of the line is sent. Raw 16-bit mono samples, at the rate lines are kept at
+const FISH_FREE = "s3-pro-free";
+const FISH_PAID = "s3-pro";
+const FISH_FREE_RETRY_MS = 30 * 60_000;
+let fishFreeRefusedUntil = 0;
+const fishAsk = (apiKey: string, text: string, voiceId: string, model: string) =>
+  fetch("https://api.fish.audio/v1/tts", {
+    method: "POST",
+    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", model },
+    body: JSON.stringify({ text, ...(voiceId ? { reference_id: voiceId } : {}), format: "pcm", sample_rate: 24000, normalize: true, latency: "normal" }),
+  });
+const fishFailed = async (res: Response, model: string) => new Error(`Fish Audio (${model}) failed (HTTP ${res.status}${res.headers.get("x-fish-error-code") ? `, ${res.headers.get("x-fish-error-code")}` : ""}): ${(await res.text().catch(() => "")).slice(0, 160)}`);
+/** The paid model wouldn't fare any better */
+const notTheModel = (res: Response) => res.status === 400 || res.status === 401 || res.status === 422 || res.headers.get("x-fish-error-code") === "concurrency_exceeded" || res.headers.get("x-fish-error-code") === "api_key_spend_limit_exceeded";
+export const fishSpeak = async (apiKey: string, text: string, voiceId: string): Promise<{ rate: number; pcm: string; model: string }> => {
+  let model = Date.now() < fishFreeRefusedUntil ? FISH_PAID : FISH_FREE;
+  let res = await fishAsk(apiKey, text, voiceId, model);
+  if (!res.ok && model === FISH_FREE && !notTheModel(res)) {
+    const why = await fishFailed(res, model);
+    fishFreeRefusedUntil = Date.now() + FISH_FREE_RETRY_MS;
+    console.warn(`[DJ] ${why.message}: the paid model reads for the next half hour`);
+    model = FISH_PAID;
+    res = await fishAsk(apiKey, text, voiceId, model);
+  }
+  if (!res.ok) throw await fishFailed(res, model);
+  if (model === FISH_FREE) fishFreeRefusedUntil = 0;
+  return { rate: 24000, pcm: Buffer.from(await res.arrayBuffer()).toString("base64"), model };
+};
+
 // ------------------ LUNA'S QUESTIONS ------------------
 /** Has Luna ask now, all at once, about every module this file uses (see access.ts): false if one was blocked */
 export const askAccess = async () =>

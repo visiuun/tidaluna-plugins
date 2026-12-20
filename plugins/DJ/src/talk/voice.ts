@@ -5,16 +5,17 @@
 //
 // Who reads a line: Edge's online voices unless the settings say to stay on this machine (they cost this machine
 // nothing and are back in a few seconds: see edge.native.ts), and whenever those can't be had, for whatever reason, the
-// local model, so the DJ is never left without a voice. With a cloud key, that voice instead.
+// local model, so the DJ is never left without a voice. With a cloud key, that voice instead. With a Fish Audio key, a
+// Fish Audio voice ahead of all of them, and whichever of them would read otherwise standing in while it doesn't answer.
 import type { Clip } from "../audio/mixer";
-import { persona, settings, voiceEngine, type Persona } from "../config";
+import { fishVoiceId, persona, settings, voiceEngine, type Persona } from "../config";
 import { later } from "../later";
 import { log, warn } from "../log";
 import { brighten, carry } from "./level";
 import { readVoice, writeVoice } from "../native";
 import { stockLines, type GenericKind } from "./script";
 import { edgeSpeak } from "../native";
-import { cloudSpeak, kokoroSpeak, voiceStatus } from "../native";
+import { cloudSpeak, fishSpeak, kokoroSpeak, voiceStatus } from "../native";
 
 const RATE = 24000;
 
@@ -25,24 +26,40 @@ const STYLE: Record<Persona["tone"], string> = {
   chill: "You are a late-night radio DJ talking to one listener. Laid-back, unhurried, soft-spoken.",
 };
 
-type Engine = "cloud" | "edge" | "local";
-const ENGINE_NAME: Record<Engine, string> = { cloud: "cloud", edge: "online", local: "local" };
+type Engine = "fish" | "cloud" | "edge" | "local";
+const ENGINE_NAME: Record<Engine, string> = { fish: "Fish Audio", cloud: "cloud", edge: "online", local: "local" };
+/** How each engine's lines begin their name on disk */
+const PREFIX: Record<Engine, string> = { fish: "fish", cloud: "cloud", edge: "edge", local: "kokoro" };
 const keyFor = (text: string, p: Persona, engine: Engine) =>
-  engine === "cloud" ? `cloud|${p.cloud}|${p.tone}|${text}` : engine === "edge" ? `edge|${p.edge}${p.edgePitch ? `|${p.edgePitch}Hz` : ""}|${p.speed}|${text}` : `kokoro|${p.kokoro}|${p.speed}|${text}`;
+  engine === "fish"
+    ? `fish|${fishVoiceId() || "default"}|${text}`
+    : engine === "cloud"
+      ? `cloud|${p.cloud}|${p.tone}|${text}`
+      : engine === "edge"
+        ? `edge|${p.edge}${p.edgePitch ? `|${p.edgePitch}Hz` : ""}|${p.speed}|${text}`
+        : `kokoro|${p.kokoro}|${p.speed}|${text}`;
 /** How far a voice's top end is lifted (dB) as this engine reads it */
 const shine = (p: Persona, engine: Engine) => (engine === "edge" ? (p.edgeBright ?? 0) : 0);
 const usingCloud = () => settings.cloudVoiceKey.trim().length > 20;
+const usingFish = () => (settings.fishVoiceKey ?? "").trim().length >= 16;
 /** Who reads the lines, in the order they are asked */
-const engines = (): Engine[] => (usingCloud() ? ["cloud"] : voiceEngine() === "edge" ? ["edge", "local"] : ["local"]);
-// The online voice having just failed, it isn't asked again for a while: the local one reads meanwhile. A minute the
-// first time, twice as long each time it fails again on being tried, up to ten
-const EDGE_RETRY_MS = 60_000;
-let edgeFails = 0;
-let edgeDownUntil = 0;
-let edgeFailure: string | undefined;
-const edgeDown = () => Date.now() < edgeDownUntil;
-/** The engines whose lines already made can be used right now: the first one's, and the stand-in's too while it is standing in */
-const usableNow = (order: Engine[]) => (order[0] === "edge" && edgeDown() ? order : order.slice(0, 1));
+const engines = (): Engine[] => {
+  const rest: Engine[] = usingCloud() ? ["cloud"] : voiceEngine() === "edge" ? ["edge", "local"] : ["local"];
+  return usingFish() ? ["fish", ...rest] : rest;
+};
+// A voice with another behind it having just failed, it isn't asked again for a while: the next one reads meanwhile.
+// A minute the first time, twice as long each time it fails again on being tried, up to ten
+const RETRY_MS = 60_000;
+const fails: Partial<Record<Engine, number>> = {};
+const downUntil: Partial<Record<Engine, number>> = {};
+const failure: Partial<Record<Engine, string>> = {};
+const isDown = (engine: Engine) => Date.now() < (downUntil[engine] ?? 0);
+/** The engines whose lines already made can be used right now: the first one's, and each stand-in's too while it is standing in */
+const usableNow = (order: Engine[]) => {
+  const out = order.slice(0, 1);
+  for (let i = 0; i < order.length - 1 && isDown(order[i]); i++) out.push(order[i + 1]);
+  return out;
+};
 
 const toBase64 = (bytes: Uint8Array) => {
   let out = "";
@@ -125,7 +142,8 @@ let disabledUntil = 0;
 let lastFailure: string | undefined;
 
 /** The line as one engine reads it: 16-bit mono samples (base64) and their rate */
-const read = async (engine: Engine, job: Job): Promise<{ pcm: string; rate: number; device?: string }> => {
+const read = async (engine: Engine, job: Job): Promise<{ pcm: string; rate: number; device?: string; model?: string }> => {
+  if (engine === "fish") return fishSpeak(settings.fishVoiceKey.trim(), job.text, fishVoiceId());
   if (engine === "cloud") return cloudSpeak(settings.cloudVoiceKey.trim(), job.text, job.p.cloud, STYLE[job.p.tone]);
   if (engine === "local") return kokoroSpeak(job.text, job.p.kokoro, job.p.speed);
   return { pcm: await mp3ToPcm((await edgeSpeak(job.text, job.p.edge, job.p.speed, job.p.edgePitch ?? 0)).mp3), rate: RATE };
@@ -135,7 +153,7 @@ const generate = async (job: Job): Promise<Clip | null> => {
   for (let i = 0; i < job.engines.length; i++) {
     const engine = job.engines[i];
     const last = i === job.engines.length - 1;
-    if (engine === "edge" && !last && edgeDown()) continue;
+    if (!last && isDown(engine)) continue;
     const key = keyFor(job.text, job.p, engine);
     try {
       // (standing in for another: it may have read this very line before)
@@ -149,22 +167,21 @@ const generate = async (job: Job): Promise<Clip | null> => {
       if (buffer.duration < 0.25) throw new Error("the voice returned no audio");
       writeVoice(key, r.pcm).catch(() => {});
       lastFailure = undefined;
-      if (engine === "edge") {
-        // (answering again after a failure: the stock lines that came due meanwhile were read by the stand-in, or not at all)
-        if (edgeFailure !== undefined) later(prepareStock, 3000);
-        edgeFailure = undefined;
-        edgeFails = 0;
-      }
-      log(`Voice: ${buffer.duration.toFixed(1)}s of speech in ${((Date.now() - t0) / 1000).toFixed(1)}s (${ENGINE_NAME[engine]}${r.device === "webgpu" ? ", on the graphics card" : r.device === "wasm" ? ", on the processor" : ""}): "${job.text}"`);
+      // (answering again after a failure: the stock lines that came due meanwhile were read by the stand-in, or not at all)
+      if (failure[engine] !== undefined) later(prepareStock, 3000);
+      failure[engine] = undefined;
+      fails[engine] = 0;
+      log(`Voice: ${buffer.duration.toFixed(1)}s of speech in ${((Date.now() - t0) / 1000).toFixed(1)}s (${ENGINE_NAME[engine]}${r.model ? ` ${r.model}` : ""}${r.device === "webgpu" ? ", on the graphics card" : r.device === "wasm" ? ", on the processor" : ""}): "${job.text}"`);
       return buffer;
     } catch (err) {
       const why = String((err as Error)?.message ?? err);
       if (!last) {
         // Whatever it was (no connection, the service refusing, a sound that can't be read): the next one reads this
         // line, and the lines of the next few minutes
-        const minutes = Math.min(10, 2 ** edgeFails++);
-        edgeDownUntil = Date.now() + minutes * EDGE_RETRY_MS;
-        edgeFailure = why;
+        const minutes = Math.min(10, 2 ** (fails[engine] ?? 0));
+        fails[engine] = (fails[engine] ?? 0) + 1;
+        downUntil[engine] = Date.now() + minutes * RETRY_MS;
+        failure[engine] = why;
         warn(`The ${ENGINE_NAME[engine]} voice failed: the ${ENGINE_NAME[job.engines[i + 1]]} one reads for the next ${minutes} minute${minutes > 1 ? "s" : ""}`, err);
         continue;
       }
@@ -194,7 +211,8 @@ const work = async () => {
         job.resolve(null);
         continue;
       }
-      const online = job.engines[0] === "edge" && !edgeDown();
+      const first = job.engines[0];
+      const online = (first === "edge" || first === "fish") && !isDown(first);
       job.resolve(await generate(job));
       // (the stock lines of a voice are several dozen at once: not all in one breath, of a service that is someone else's)
       if (online && !job.urgent && queue.length) await new Promise((r) => setTimeout(r, 700));
@@ -260,11 +278,12 @@ export const speak = (text: string, urgent = true, wanted?: () => boolean): Prom
  * the first place, isn't wanted any more by then, or the online voice failed again.
  */
 export const reread = async (clip: Clip, text: string, wanted?: () => boolean): Promise<Clip | null> => {
-  const standIn = (c: Clip) => c.key.startsWith("kokoro|");
-  if (engines()[0] !== "edge" || !standIn(clip)) return null;
-  const wait = edgeDownUntil - Date.now();
+  const first = engines()[0];
+  const standIn = (c: Clip) => !c.key.startsWith(`${PREFIX[first]}|`);
+  if (engines().length < 2 || !standIn(clip)) return null;
+  const wait = (downUntil[first] ?? 0) - Date.now();
   if (wait > 0) await new Promise((r) => setTimeout(r, wait + 400));
-  if (engines()[0] !== "edge" || edgeDown() || (wanted && !wanted())) return null;
+  if (engines()[0] !== first || isDown(first) || (wanted && !wanted())) return null;
   const again = await speak(text, false, wanted);
   return again && !standIn(again) ? again : null;
 };
@@ -302,12 +321,24 @@ export const prepareStock = () => {
   for (const kind of ["switch", "request", "signoff", "hello", "mashStart", "mashHere", "mashWait", "mashFail"] as GenericKind[]) for (const text of stockLines(kind, persona().tone)) speak(text, false).catch(() => {});
 };
 
-/** Who is reading the lines right now: Edge's online voices, the local one standing in for them, the local one by choice, or a cloud voice */
-export const readingNow = (): "online" | "standin" | "local" | "cloud" => (usingCloud() ? "cloud" : voiceEngine() !== "edge" ? "local" : edgeDown() ? "standin" : "online");
+/**
+ * Who is reading the lines right now: a Fish Audio voice, Edge's online voices, the local one standing in for them, the
+ * local one by choice, or a cloud voice. `fishDown`: Fish Audio isn't answering, and the one in `by` reads meanwhile
+ */
+export const readingNow = (): { by: "fish" | "online" | "standin" | "local" | "cloud"; fishDown?: boolean } => {
+  const now = usableNow(engines());
+  const reading = now[now.length - 1];
+  const by = reading === "fish" ? "fish" : reading === "cloud" ? "cloud" : reading === "edge" ? "online" : now.includes("edge") ? "standin" : "local";
+  return { by, fishDown: now[0] === "fish" && reading !== "fish" };
+};
 
 export type VoiceState = {
   usable: boolean;
   cloud: boolean;
+  /** A Fish Audio voice is the one in use */
+  fish: boolean;
+  /** ...but it just failed (why), and the next voice reads until it is tried again */
+  fishDown?: string;
   /** Edge's online voices are the ones in use */
   online: boolean;
   /** ...but they just failed (why), and the local voice is reading until they are tried again */
@@ -321,16 +352,22 @@ export type VoiceState = {
   error?: string;
 };
 export const voiceState = async (): Promise<VoiceState> => {
-  const cloud = usingCloud();
-  const online = !cloud && voiceEngine() === "edge";
-  const down = online && edgeDown();
+  const order = engines();
+  const now = usableNow(order);
+  const reading = now[now.length - 1];
+  const fish = order[0] === "fish";
+  const cloud = order.includes("cloud");
+  const online = order.includes("edge");
+  const down = online && isDown("edge");
   const s = await voiceStatus().catch(() => ({ available: false, downloaded: false, everReady: false, busy: false, progress: undefined, error: "voice engine unavailable" }));
   return {
-    usable: cloud || online || s.available,
+    usable: fish || cloud || online || s.available,
     cloud,
+    fish,
+    fishDown: fish && isDown("fish") ? (failure.fish ?? "no answer") : undefined,
     online,
-    onlineDown: down ? (edgeFailure ?? "no answer") : undefined,
-    quick: cloud || (online && !down),
+    onlineDown: down ? (failure.edge ?? "no answer") : undefined,
+    quick: reading !== "local",
     downloaded: s.downloaded,
     busy: s.busy || working,
     progress: s.progress,

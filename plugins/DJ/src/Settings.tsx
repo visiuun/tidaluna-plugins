@@ -29,7 +29,9 @@ const Overview = () => {
     ? "Checking the voice…"
     : !voice.usable
       ? "Voice unavailable here: the DJ will mix without talking"
-      : voice.cloud
+      : voice.fish && !voice.fishDown
+        ? "Voice: Fish Audio (your key), with the others standing by"
+        : voice.cloud
         ? "Voice: cloud (your OpenAI key)"
         : voice.online && !voice.onlineDown
           ? "Voice: online (Edge's voices), with the local one standing by"
@@ -40,7 +42,9 @@ const Overview = () => {
             : voice.busy
               ? "Voice: local model, preparing lines…"
               : `Voice: local model, ready${voice.error ? ` (last error: ${voice.error})` : ""}`;
-  const standIn = voice?.onlineDown ? `The online voice isn't answering (${voice.onlineDown}): the local one reads until it is tried again shortly` : undefined;
+  const standIn = voice?.fishDown
+    ? `Fish Audio isn't answering (${voice.fishDown}): the next voice reads until it is tried again shortly`
+    : voice?.onlineDown ? `The online voice isn't answering (${voice.onlineDown}): the local one reads until it is tried again shortly` : undefined;
   return (
     <div style={box}>
       <div style={{ fontWeight: 600, marginBottom: 4 }}>
@@ -84,6 +88,7 @@ export const Settings = () => {
   // Read from window.luna rather than imported (see 3DCover): avoids dependency registration issues on live reload
   const { LunaButtonSetting, LunaNumberSetting, LunaSelectItem, LunaSelectSetting, LunaSettings, LunaSwitchSetting } = window.luna.ui!;
   const LunaSecureTextSetting = window.luna.ui!.LunaSecureTextSetting as React.ComponentType<any>;
+  const LunaTextSetting = window.luna.ui!.LunaTextSetting as React.ComponentType<any>;
   const [state, setState] = React.useState({ ...settings });
   const [status, setStatus] = React.useState(getStatus());
   const [dir, setDir] = React.useState("");
@@ -245,6 +250,21 @@ export const Settings = () => {
         desc="An OpenAI API key. With it the DJ's lines are spoken by OpenAI's voices instead of either of the above. Only the text of each line is sent. Leave empty not to use it"
         value={state.cloudVoiceKey}
         onChange={(e: any) => set("cloudVoiceKey", String(e.target.value ?? ""))}
+      />
+
+      <LunaSecureTextSetting
+        title="Fish Audio voice: API key (optional)"
+        desc="A Fish Audio API key (fish.audio, API keys). With it the DJ's lines are read by the Fish Audio voice below, ahead of all the others, on Fish Audio's free model (s3-pro-free), and where Fish Audio refuses that one (it is free within limits of fair use), on the same model paid for (s3-pro, about $15 for 12 hours of speech; every line is made once and kept). Only the text of each line is sent. Whenever Fish Audio doesn't answer, the voice that would read otherwise stands in. Leave empty not to use it"
+        value={state.fishVoiceKey}
+        onChange={(e: any) => set("fishVoiceKey", String(e.target.value ?? ""))}
+        onBlur={() => prepareStock()}
+      />
+      <LunaTextSetting
+        title="Fish Audio voice"
+        desc="The voice's id, or a link to its page on fish.audio (fish.audio/m/…). Empty: Fish Audio's default voice"
+        value={state.fishVoice}
+        onChange={(e: any) => set("fishVoice", String(e.target.value ?? ""))}
+        onBlur={() => prepareStock()}
       />
 
       <LunaButtonSetting

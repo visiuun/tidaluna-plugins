@@ -472,9 +472,12 @@ export const mountUi = (unloads: Set<LunaUnload>, openStage: () => void) => {
     powered.classList.toggle("on", poweredByTrueTaste() && !follow);
     const p = persona();
     titleVoice.textContent = p.name;
-    const by = readingNow();
-    reader.textContent =
-      by === "online"
+    const { by, fishDown } = readingNow();
+    reader.textContent = fishDown
+      ? `Fish Audio isn't answering: the ${by === "online" ? "online" : by === "cloud" ? "cloud" : "local"} voice is reading`
+      : by === "fish"
+        ? "Read by your Fish Audio voice"
+        : by === "online"
         ? `Read online, by Edge's ${p.edge.replace(/^[a-z]+-[A-Z]+-|(Multilingual)?Neural$/g, "")} voice`
         : by === "standin"
           ? "Edge's online voice isn't answering: the local voice is reading"

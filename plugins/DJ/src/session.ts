@@ -656,7 +656,7 @@ class Session {
 
     const voice = await voiceState();
     const talkative = settings.commentary !== "off" && voice.usable;
-    if (talkative && !voice.cloud && !voice.online && !voice.downloaded) notify("DJ: setting up the voice (one-time download, about 330 MB). The voice joins in a few minutes");
+    if (talkative && !voice.fish && !voice.cloud && !voice.online && !voice.downloaded) notify("DJ: setting up the voice (one-time download, about 330 MB). The voice joins in a few minutes");
     // (Started for a mashup: the voice's stock lines are made once that is under way, not while it is
     // being put together, which the same processor has to do)
     if (talkative && !this.forMashup) prepareStock();

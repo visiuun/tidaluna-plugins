@@ -39,6 +39,10 @@ export type PluginSettings = {
   transitionOnly: boolean;
   allowExplicit: boolean;
   cloudVoiceKey: string; // optional OpenAI API key: a cloud voice instead of the local one
+  /** Optional Fish Audio API key: the lines are read by a Fish Audio voice (see fishSpeak in talk/voice.native.ts) */
+  fishVoiceKey: string;
+  /** Which Fish Audio voice: its id, or a link to its page (the id is taken out of it). Empty: Fish Audio's default voice */
+  fishVoice: string;
   /** Who reads the lines: Edge's online voices (the local one steps in whenever they can't be had), or only the model on this machine */
   voiceEngine: VoiceEngine;
   /** The version Luna's questions were all allowed for (see access.ts): until it changes, nothing is asked first */
@@ -70,6 +74,8 @@ export const settings = await ReactiveStore.getPluginStorage<PluginSettings>("DJ
   transitionOnly: true,
   allowExplicit: true,
   cloudVoiceKey: "",
+  fishVoiceKey: "",
+  fishVoice: "",
   voiceEngine: "edge",
   accessFor: "",
   stageBackdrop: true,
@@ -95,6 +101,11 @@ export const VOICES: Persona[] = [
 ];
 /** (settings saved before there was a choice have none: the online voices, then) */
 export const voiceEngine = (): VoiceEngine => (settings.voiceEngine === "local" ? "local" : "edge");
+/** The Fish Audio voice asked for: the 32-character id, out of a link to the voice's page too (fish.audio/m/<id>). "" for Fish Audio's default */
+export const fishVoiceId = () => {
+  const s = (settings.fishVoice ?? "").trim();
+  return s.match(/[0-9a-f]{32}/i)?.[0].toLowerCase() ?? s;
+};
 /** (off unless one was chosen) */
 export const jingleStyle = (): Jingle => (JINGLES.some((j) => j.id === settings.jingle) ? settings.jingle : "off");
 export const persona = () => VOICES.find((v) => v.id === settings.voice) ?? VOICES.find((v) => v.id === "bella")!;

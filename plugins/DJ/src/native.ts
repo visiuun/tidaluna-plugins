@@ -37,5 +37,6 @@ export const voiceStatus = gated(voice.voiceStatus);
 export const stopVoiceEngine = gated(voice.stopVoiceEngine);
 export const clearVoiceModel = gated(voice.clearVoiceModel);
 export const cloudSpeak = gated(voice.cloudSpeak);
+export const fishSpeak = gated(voice.fishSpeak);
 
 export const edgeSpeak = gated(edge.edgeSpeak);
