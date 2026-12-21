@@ -69,6 +69,8 @@ export type StageSource = {
     volume: () => { percent: number; muted: boolean };
     setVolume: (percent: number) => void;
   };
+  /** The singer and the rest of the playing song, each at a level of its own (percent of what it is). `usable`: the DJ's mixer is what plays (it is the one that can) */
+  balance: { now: () => { vocals: number; music: number }; set: (part: "vocals" | "music", percent: number) => void; usable: () => boolean };
   stop: () => void;
   /** What the full screen takes from other plugins, when they are there (see THROUGH): their backdrop, TIDAL's lyrics, 3D Cover's depth on the cover */
   guests: () => { backdrop: boolean; lyrics: boolean; cover3d: boolean };
@@ -277,6 +279,21 @@ const css = `
   .${R} .vol:hover .vtrack::before, .${R} .vol:hover .vfill { width: 10px; margin-left: -5px; }
   .${R} .vol .pct { font-size: 12px; line-height: 16px; font-weight: 600; font-variant-numeric: tabular-nums; color: ${T.secondary}; }
   .${R} .vol.muted .vfill { background: ${T.tertiary}; }
+  /* (the singer and the rest of the song, each with a small bar of its own: out to the left of the volume while the mouse is on it) */
+  .${R} .vol .parts { position: absolute; right: 100%; top: 0; bottom: 0; display: flex; align-items: flex-end; gap: 4px; padding-right: 10px; opacity: 0; pointer-events: none; transform: translateX(8px); transition: opacity .2s ease, transform .2s ease; }
+  .${R} .vol:hover .parts, .${R} .vol.parting .parts { opacity: 1; pointer-events: auto; transform: none; }
+  .${R} .vol.noparts .parts { display: none; }
+  .${R} .vol .part { height: 150px; width: 34px; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .${R} .vol .ptrack { position: relative; flex: 1; width: 24px; min-height: 30px; cursor: pointer; touch-action: none; }
+  .${R} .vol .ptrack::before, .${R} .vol .pfill { position: absolute; left: 50%; width: 4px; margin-left: -2px; border-radius: 1000px; transition: width .15s ease, margin-left .15s ease; }
+  .${R} .vol .ptrack::before { content: ""; top: 0; bottom: 0; background: ${T.ultraThin}; }
+  .${R} .vol .pfill { bottom: 0; background: #fff; }
+  .${R} .vol .part:hover .ptrack::before, .${R} .vol .part:hover .pfill { width: 8px; margin-left: -4px; }
+  .${R} .vol .part button { width: 24px; height: 24px; border: 0; padding: 0; border-radius: 1000px; background: transparent; color: #fff; display: grid; place-items: center; cursor: pointer; flex: none; }
+  .${R} .vol .part button:hover { background: ${T.ultraThin}; }
+  .${R} .vol .part button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .${R} .vol .part.off button { color: ${T.tertiary}; }
+  .${R} .vol .part .ppct { font-size: 10px; line-height: 16px; font-weight: 600; font-variant-numeric: tabular-nums; color: ${T.secondary}; }
   .${R}.resting .ctl, .${R}.resting .vol { opacity: 0; pointer-events: none; }
 
   /* ("Up next" goes out of sight with the buttons while the mouse is still, and is back for as long as there is
@@ -314,6 +331,8 @@ const ICON_PREV = `<svg class="solid" viewBox="0 0 24 24"><path d="M6 5.5v13" fi
 const ICON_NEXT = `<svg class="solid" viewBox="0 0 24 24"><path d="M18 5.5v13" fill="none" stroke-width="2.2"/><path d="M5.5 5.8v12.4a.8.8 0 0 0 1.2.7l8.7-6.2a.8.8 0 0 0 0-1.4L6.7 5.1a.8.8 0 0 0-1.2.7Z"/></svg>`;
 const ICON_PLAY = `<svg class="solid" viewBox="0 0 24 24"><path d="M8 5.6v12.8a.9.9 0 0 0 1.4.8l10-6.4a.9.9 0 0 0 0-1.6l-10-6.4A.9.9 0 0 0 8 5.6Z"/></svg>`;
 const ICON_PAUSE = `<svg class="solid" viewBox="0 0 24 24"><rect x="6.5" y="5" width="3.6" height="14" rx="1"/><rect x="13.9" y="5" width="3.6" height="14" rx="1"/></svg>`;
+const ICON_MIC = `<svg viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11v1a6.5 6.5 0 0 0 13 0v-1M12 18.5v3"/></svg>`;
+const ICON_HEADPHONES = `<svg viewBox="0 0 24 24"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="14" width="4.5" height="7" rx="1.6"/><rect x="16.5" y="14" width="4.5" height="7" rx="1.6"/></svg>`;
 const ICON_LYRICS = `<svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h8"/></svg>`;
 const ICON_OPTIONS = `<svg viewBox="0 0 24 24"><path d="M4 7h8.5M19.5 7h.5M4 17h.5M11.5 17H20"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg>`;
 // (TrueTaste's thumb)
@@ -569,8 +588,25 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   const volTrack = el("div", "vtrack");
   const volFill = el("div", "vfill");
   volTrack.append(volFill);
-  vol.append(volTrack, volPct);
-  vol.title = "Volume (the mouse wheel works on it)";
+  // The singer and the rest of the song, each with a small bar of its own (see the part sliders, below)
+  const volParts = el("div", "parts");
+  const partOf = (icon: string) => {
+    const box = el("div", "part");
+    const track = el("div", "ptrack");
+    const fill = el("div", "pfill");
+    const button = el("button");
+    button.type = "button";
+    button.innerHTML = icon;
+    const pct = el("span", "ppct");
+    track.append(fill);
+    box.append(track, button, pct);
+    volParts.append(box);
+    return { box, track, fill, button, pct };
+  };
+  const partVocals = partOf(ICON_MIC);
+  const partMusic = partOf(ICON_HEADPHONES);
+  vol.append(volParts, volTrack, volPct);
+  volTrack.title = volPct.title = "Volume (the mouse wheel works on it)";
   const tlRow = el("div", "tlrow");
   tlRow.append(timeline);
   const next = el("div", "next");
@@ -2052,6 +2088,103 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     },
     { passive: false },
   );
+  // The singer and the rest of the song, each at a level of its own: dragged, clicked, or the mouse wheel over it;
+  // a click on the picture under one takes it away altogether, and brings it back
+  const PARTS = [
+    { part: "vocals" as const, ui: partVocals, name: "Vocals", back: 100, held: undefined as { percent: number; until: number } | undefined, shown: "", show: (_percent: number) => {}, dragging: () => false as boolean },
+    { part: "music" as const, ui: partMusic, name: "Music", back: 100, held: undefined as { percent: number; until: number } | undefined, shown: "", show: (_percent: number) => {}, dragging: () => false as boolean },
+  ];
+  let partDrags = 0;
+  for (const P of PARTS) {
+    const show = (percent: number) => {
+      const key = String(percent);
+      if (key === P.shown) return;
+      P.shown = key;
+      setText(P.ui.pct, `${percent}%`);
+      P.ui.fill.style.height = `${percent}%`;
+      P.ui.box.classList.toggle("off", percent === 0);
+      P.ui.box.title = `${P.name}: ${percent}% of what ${P.part === "vocals" ? "they are" : "it is"} in the song. The mouse wheel works on it, and a click on the picture takes ${P.part === "vocals" ? "them" : "it"} out or brings ${P.part === "vocals" ? "them" : "it"} back`;
+    };
+    const set = (p: number) => {
+      const percent = Math.round(clamp(p, 0, 100));
+      P.held = { percent, until: Date.now() + 800 };
+      show(percent);
+      src.balance.set(P.part, percent);
+    };
+    const at = (clientY: number) => {
+      const r = P.ui.track.getBoundingClientRect();
+      // (the last few percent at either end are the end: nobody lands a mouse on exactly 100)
+      const p = ((r.bottom - clientY) / Math.max(1, r.height)) * 100;
+      return p > 96 ? 100 : p < 4 ? 0 : p;
+    };
+    let drag: number | undefined;
+    P.ui.track.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      drag = e.pointerId;
+      partDrags++;
+      vol.classList.add("parting");
+      P.ui.track.setPointerCapture(e.pointerId);
+      set(at(e.clientY));
+      e.preventDefault();
+    });
+    P.ui.track.addEventListener("pointermove", (e) => {
+      if (drag === e.pointerId) set(at(e.clientY));
+    });
+    const end = (e: PointerEvent) => {
+      if (drag !== e.pointerId) return;
+      drag = undefined;
+      if (--partDrags <= 0) {
+        partDrags = 0;
+        vol.classList.remove("parting");
+      }
+      try {
+        P.ui.track.releasePointerCapture(e.pointerId);
+      } catch {}
+    };
+    P.ui.track.addEventListener("pointerup", end);
+    P.ui.track.addEventListener("pointercancel", end);
+    P.ui.button.addEventListener("click", () => {
+      const now = src.balance.now()[P.part];
+      if (now > 0) {
+        P.back = now;
+        set(0);
+      } else set(P.back || 100);
+    });
+    let left = 0;
+    P.ui.box.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        // (this bar's, not the volume's it sits in)
+        e.stopPropagation();
+        const now = P.held && Date.now() < P.held.until ? P.held.percent : src.balance.now()[P.part];
+        const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        const notch = e.shiftKey ? 1 : 5;
+        left += Math.abs(delta) >= 50 ? notch * Math.sign(-delta) : (-delta / 50) * notch;
+        const whole = Math.trunc(left);
+        if (!whole) return;
+        left -= whole;
+        set(now + whole);
+      },
+      { passive: false },
+    );
+    P.show = show;
+    P.dragging = () => drag !== undefined;
+  }
+  let shownParts: boolean | undefined;
+  const updateParts = () => {
+    const usable = src.balance.usable();
+    if (usable !== shownParts) {
+      shownParts = usable;
+      vol.classList.toggle("noparts", !usable);
+    }
+    if (!usable) return;
+    const now = src.balance.now();
+    for (const P of PARTS) {
+      if (P.dragging() || (P.held && Date.now() < P.held.until)) continue;
+      P.show(now[P.part]);
+    }
+  };
   let shownVol = "";
   const showVol = (percent: number, muted: boolean) => {
     const key = `${percent}|${muted}`;
@@ -2073,6 +2206,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
         playBtn.title = playing ? "Pause" : "Play";
       }
     }
+    updateParts();
     if (volDrag !== undefined || (volHeld && Date.now() < volHeld.until)) return;
     const v = src.player.volume();
     showVol(Math.round(v.percent), v.muted);

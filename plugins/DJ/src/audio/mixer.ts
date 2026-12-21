@@ -375,6 +375,18 @@ export class Mixer {
   stemDrop(name: string) {
     return this.call("stemDrop", { name }).catch(() => {});
   }
+  /** How loud a song's singer and the rest of it are, 0-1 (1 and 1: as it is). See VOCALS AND MUSIC in mixer.page.js */
+  setBalance(vocals: number, music: number) {
+    return this.call("setBalance", { vocals, music }).catch(() => {});
+  }
+  /** The piece of a playing song whose voice is wanted next for that (samples from..to of track `id`), if any */
+  balWant() {
+    return this.call<{ want: { id: string; index: number; from: number; to: number } | null }>("balWant");
+  }
+  /** Picks up that piece's voice: of what was handed over under `job`, what comes after its first `skip` samples */
+  balGive(job: string, id: string, index: number, skip: number) {
+    return this.call("balGive", { job, id, index, skip });
+  }
   /** How the pieces of a mashup under way have been arriving */
   feedState() {
     return this.call<{

@@ -544,8 +544,12 @@ registerProcessor("dj-limiter", Limiter);
     // (post: where a move's own filters go in, after the fader. At rest it passes the sound through as it is)
     const post = ctx.createGain();
     low.connect(hp).connect(lp).connect(fader).connect(post).connect(trim).connect(music);
+    // (in: what the deck's own sources play into. Passes the sound through as it is, except where the song's voice
+    // and the rest of it are wanted at levels of their own: see VOCALS AND MUSIC)
+    const into = ctx.createGain();
+    into.connect(low);
     // (fx: what a move has added to the deck, see EFFECTS: let go of with it)
-    const deck = { id, trackId, buffer: t.buffer, low, hp, lp, fader, post, trim, sources: [], map: [], stopAt: Infinity, fx: [] };
+    const deck = { id, trackId, buffer: t.buffer, in: into, low, hp, lp, fader, post, trim, sources: [], map: [], stopAt: Infinity, fx: [], bal: null, balOver: false };
     decks.set(id, deck);
     return deck;
   };
@@ -569,7 +573,7 @@ registerProcessor("dj-limiter", Limiter);
   const source = (deck, buffer) => {
     const s = ctx.createBufferSource();
     s.buffer = buffer;
-    s.connect(deck.low);
+    s.connect(deck.in);
     return keep(deck, s);
   };
   // Every start lands exactly on a sample, in time and in the track. A source started between two
@@ -580,6 +584,7 @@ registerProcessor("dj-limiter", Limiter);
   const play = (deck, when, pos) => {
     when = onSample(when);
     pos = onSample(Math.max(0, pos));
+    balReset(deck);
     source(deck, deck.buffer).start(when, pos);
     deck.map = [{ t: when, pos, rate: 1 }];
   };
@@ -590,6 +595,7 @@ registerProcessor("dj-limiter", Limiter);
     const skipped = Math.round(skip * sr);
     when = first / sr;
     skip = skipped / sr;
+    balReset(deck);
     source(deck, st.buffer).start(when, skip);
     // (The untouched track takes over on the very next sample after the lead-in's last)
     const joinAt = (first + st.spliceOut - skipped) / sr;
@@ -696,6 +702,12 @@ registerProcessor("dj-limiter", Limiter);
         s.stop(when + 0.03);
       } catch {}
     }
+    if (deck.bal)
+      for (const s of deck.bal.sources) {
+        try {
+          s.stop(when + 0.03);
+        } catch {}
+      }
     deck.stopAt = Math.min(deck.stopAt, when);
   };
   const fadeOutAt = (deck, when, fade) => {
@@ -730,6 +742,7 @@ registerProcessor("dj-limiter", Limiter);
       s.buffer = null;
     }
     deck.sources = [];
+    balClose(deck);
     for (const n of deck.fx) {
       try {
         n.disconnect();
@@ -849,6 +862,8 @@ registerProcessor("dj-limiter", Limiter);
    */
   const rollCuts = (beats) => (beats >= 8 ? [1, 1, 1, 1, 0.5, 0.5, 0.5, 0.5, 0.25, 0.25, 0.25, 0.25, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125] : [1, 1, 0.5, 0.5, 0.25, 0.25, 0.125, 0.125, 0.125, 0.125]);
   const roll = (deck, t0, beat, cuts, level = 1) => {
+    // (what is cut up and played again is the song as it is)
+    balEnd(deck, t0);
     const pos = onSample(positionAt(deck, t0));
     const g = deck.fader.gain;
     let T = onSample(t0 + cuts[0] * beat);
@@ -1401,6 +1416,233 @@ registerProcessor("dj-limiter", Limiter);
     return { seconds: n / sr, voice: share, level };
   };
   const stemDrop = ({ name }) => (stemSets.delete(name), {});
+
+  // ------------------ VOCALS AND MUSIC ------------------
+  // A song's singer and the rest of it, each at a level of its own (the two small sliders by the full screen's
+  // volume). The song goes on playing whole, as it always does. Where its voice has been taken out (a piece at a
+  // time, ahead of where it plays: see balWant), the whole is brought to the music's level and the voice is added
+  // by the difference, sample on sample: whole × m + voice × (v − m) is voice × v + the rest × m. Where a piece isn't
+  // there in time, that stretch plays as it is. With both at 1 nothing here is in the sound's way: the deck's way in
+  // is a gain of exactly one.
+  //   deck.bal: { c: 1 where a piece is in place and 0 elsewhere (a few milliseconds from one to the other),
+  //     km: c × (m − 1), onto the whole's gain; kv: c × (v − m), the voice's gain; voice: what the pieces play into;
+  //     placed: index → { start, end } (frames of the output); sources }
+  const BAL_SEG = 254976 - 2 * 3072; // (a piece: see STEM_PIECE in stems.ts)
+  const BAL_AHEAD = 4;
+  const BAL_KEPT = 24;
+  const BAL_EDGE = 0.008;
+  const balance = { v: 1, m: 1 };
+  const balCache = new Map(); // `${track}:${index}` → the voice of that piece of it
+  let balTimer = 0;
+  const balOn = () => balance.v !== 1 || balance.m !== 1;
+  const balOf = (deck) => {
+    if (deck.bal) return deck.bal;
+    const c = ctx.createConstantSource();
+    c.offset.value = 0;
+    const km = ctx.createGain();
+    km.gain.value = balance.m - 1;
+    const kv = ctx.createGain();
+    kv.gain.value = balance.v - balance.m;
+    const voice = ctx.createGain();
+    voice.gain.value = 0;
+    c.connect(km).connect(deck.in.gain);
+    c.connect(kv).connect(voice.gain);
+    voice.connect(deck.low);
+    c.start();
+    deck.bal = { c, km, kv, voice, placed: new Map(), sources: [] };
+    return deck.bal;
+  };
+  const balHold = (param, T) => {
+    if (param.cancelAndHoldAtTime) param.cancelAndHoldAtTime(T);
+    else {
+      const v = param.value;
+      param.cancelScheduledValues(T);
+      param.setValueAtTime(v, T);
+    }
+  };
+  /** Where the deck's pieces are in place, from now on: `c` is 1 over each unbroken run of them */
+  const balCover = (deck) => {
+    const bal = deck.bal;
+    if (!bal) return;
+    const sr = ctx.sampleRate;
+    const now = ctx.currentTime;
+    const R = BAL_EDGE;
+    const o = bal.c.offset;
+    const runs = [];
+    for (const p of [...bal.placed.values()].filter((p) => p.played && p.end / sr > now).sort((x, y) => x.start - y.start)) {
+      const last = runs[runs.length - 1];
+      if (last && p.start <= last.end + 1) last.end = Math.max(last.end, p.end);
+      else runs.push({ start: p.start, end: p.end });
+    }
+    balHold(o, now);
+    const inOne = runs.length && runs[0].start / sr <= now + R;
+    // (one that is over within a moment is left to end: there is no room to come up in first)
+    const ending = inOne && runs[0].end / sr <= now + 3 * R;
+    if (ending) o.linearRampToValueAtTime(0, runs[0].end / sr);
+    else o.linearRampToValueAtTime(inOne ? 1 : 0, now + R);
+    for (let k = ending ? 1 : 0; k < runs.length; k++) {
+      const from = runs[k].start / sr;
+      const to = runs[k].end / sr;
+      if (k > 0 || !inOne) {
+        o.setValueAtTime(0, from);
+        o.linearRampToValueAtTime(1, from + R);
+      }
+      o.setValueAtTime(1, to - R);
+      o.linearRampToValueAtTime(0, to);
+    }
+  };
+  /** The voice of piece `index` goes onto the deck, on the sample; `zero`: the frame the track's first sample falls on, `first`: the soonest frame anything can start on */
+  const balPlace = (deck, index, voc, zero, first) => {
+    const sr = ctx.sampleRate;
+    const bal = balOf(deck);
+    let frame = zero + index * BAL_SEG;
+    let offset = 0;
+    if (frame < first) {
+      offset = first - frame;
+      frame = first;
+    }
+    const end = zero + index * BAL_SEG + voc.length;
+    const played = end - frame >= 0.05 * sr;
+    bal.placed.set(index, { start: frame, end, played });
+    if (!played) return;
+    const s = ctx.createBufferSource();
+    s.buffer = voc;
+    s.connect(bal.voice);
+    s.start(frame / sr, offset / sr);
+    if (deck.stopAt < Infinity) {
+      try {
+        s.stop(deck.stopAt + 0.03);
+      } catch {}
+    }
+    bal.sources.push(s);
+    s.onended = () => {
+      const i = bal.sources.indexOf(s);
+      if (i >= 0) bal.sources.splice(i, 1);
+      try {
+        s.disconnect();
+        s.buffer = null;
+      } catch {}
+    };
+    balCover(deck);
+  };
+  /** From T the deck plays as it is, for good (what is done with it from there isn't the song playing through: a brake, a roll, a mashup) */
+  const balEnd = (deck, T) => {
+    deck.balOver = true;
+    const bal = deck.bal;
+    if (!bal) return;
+    T = Math.max(T, ctx.currentTime);
+    balHold(bal.c.offset, T);
+    bal.c.offset.linearRampToValueAtTime(0, T + BAL_EDGE);
+    for (const s of bal.sources) {
+      try {
+        s.stop(T + BAL_EDGE + 0.002);
+      } catch {}
+    }
+    bal.placed.clear();
+  };
+  /** The deck starts playing from somewhere (again) */
+  const balReset = (deck) => {
+    if (deck.bal) balEnd(deck, ctx.currentTime);
+    deck.balOver = false;
+  };
+  const balClose = (deck) => {
+    const bal = deck.bal;
+    if (!bal) return;
+    deck.bal = null;
+    for (const s of bal.sources) {
+      try {
+        s.stop();
+      } catch {}
+      s.disconnect();
+      s.buffer = null;
+    }
+    try {
+      bal.c.stop();
+    } catch {}
+    for (const n of [bal.c, bal.km, bal.kv, bal.voice]) {
+      try {
+        n.disconnect();
+      } catch {}
+    }
+  };
+  /**
+   * Puts the pieces that are there onto the decks that play, and returns the first one that isn't: the next few
+   * of every deck that is playing its own track through (or is about to), in the order they are heard. Not during a
+   * mashup, which is made of the two songs' voices already.
+   */
+  const balTick = () => {
+    if (!balOn() || liveMash) return null;
+    const sr = ctx.sampleRate;
+    const now = ctx.currentTime;
+    let want = null;
+    for (const deck of decks.values()) {
+      if (!deck.buffer || deck.balOver || deck.stopAt <= now + 0.2) continue;
+      const last = deck.map[deck.map.length - 1];
+      if (!last || last.rate !== 1) continue;
+      const zero = Math.round(last.t * sr) - Math.round(last.pos * sr);
+      const first = Math.max(Math.round((now + 0.08) * sr), Math.round(last.t * sr));
+      const i0 = Math.max(0, Math.floor((first - zero) / BAL_SEG));
+      for (let i = i0; i < i0 + BAL_AHEAD; i++) {
+        const from = i * BAL_SEG;
+        // (the separator wants a second of sound at least)
+        if (from + sr > deck.buffer.length) break;
+        const at = (zero + from) / sr;
+        if (at >= deck.stopAt) break;
+        if (deck.bal && deck.bal.placed.has(i)) continue;
+        const voc = balCache.get(deck.trackId + ":" + i);
+        if (voc) {
+          balPlace(deck, i, voc, zero, first);
+          continue;
+        }
+        if (!want || at < want.at) want = { id: deck.trackId, index: i, from, to: Math.min(deck.buffer.length, from + BAL_SEG), at };
+        break;
+      }
+      // (what has been heard is let go of)
+      if (deck.bal) for (const [i, p] of deck.bal.placed) if (p.end / sr < now - 0.5) deck.bal.placed.delete(i);
+    }
+    return want;
+  };
+  /** How loud the singer and the rest of the song are (1: as they are). Heard at once where the pieces are in place */
+  const setBalance = ({ vocals, music }) => {
+    balance.v = Math.max(0, Math.min(1, Number(vocals)));
+    balance.m = Math.max(0, Math.min(1, Number(music)));
+    if (!(balance.v >= 0)) balance.v = 1;
+    if (!(balance.m >= 0)) balance.m = 1;
+    const now = ctx.currentTime;
+    for (const deck of decks.values()) {
+      if (!deck.bal) continue;
+      deck.bal.km.gain.setTargetAtTime(balance.m - 1, now, 0.02);
+      deck.bal.kv.gain.setTargetAtTime(balance.v - balance.m, now, 0.02);
+    }
+    if (balOn() && !balTimer) balTimer = setInterval(balTick, 300);
+    if (!balOn() && balTimer) {
+      clearInterval(balTimer);
+      balTimer = 0;
+    }
+    return {};
+  };
+  /** The piece that is wanted next (see balTick), if any: { id, index, from, to (samples of the track) } */
+  const balWant = () => ({ want: balTick() });
+  /**
+   * Picks up the voice of piece `index` of track `id`: what was handed over started at sample `from` of the
+   * track, and the first `skip` samples of it were only there for the separator to hear what is around the piece
+   */
+  const balGive = async ({ job, id, index, skip = 0 }) => {
+    const res = await fetch("/blob/" + job + ".v");
+    if (!res.ok) throw new Error("the separated voice didn't arrive");
+    const v = new Int16Array(await res.arrayBuffer());
+    const n = Math.min(BAL_SEG, (v.length >> 1) - skip);
+    if (n <= 0) throw new Error("no voice in what came back");
+    const voc = ctx.createBuffer(2, n, ctx.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const out = voc.getChannelData(c);
+      for (let i = 0; i < n; i++) out[i] = v[2 * (skip + i) + c] / 32768;
+    }
+    balCache.set(id + ":" + index, voc);
+    while (balCache.size > BAL_KEPT) balCache.delete(balCache.keys().next().value);
+    balTick();
+    return {};
+  };
 
   // A feed is one song's separated pieces going into a mashup that is already scheduled:
   //   { name, deck, frameOf(sample of the track) → frame of the output it is heard at,
@@ -3154,6 +3396,9 @@ registerProcessor("dj-limiter", Limiter);
     stemIn,
     stemShift,
     stemDrop,
+    setBalance,
+    balWant,
+    balGive,
     feedState,
     clip,
     status: () => {
@@ -3357,6 +3602,8 @@ registerProcessor("dj-limiter", Limiter);
         // Two songs as one (see MASHUPS). `a` is the song that is playing, `b` the other one, which is
         // the one that is left at the end. It is a build and a drop: from T1, for `bars1` bars, one of
         // the two is heard over the other; on the line they end on (Tland), `b` lands, whole.
+        // (a mashup has the two songs' voices at levels of its own: see VOCALS AND MUSIC)
+        balEnd(a, ctx.currentTime);
         const way = plan.way || "voice";
         const grid = plan.stems || {};
         const sr = ctx.sampleRate;
@@ -3494,6 +3741,7 @@ registerProcessor("dj-limiter", Limiter);
               b.fader.gain.linearRampToValueAtTime(0, T);
               stopSources(b, T + 0.1);
               // (it plays on to its own end: it was to stop where the mashup landed)
+              a.balOver = false;
               for (const s of a.sources) {
                 try {
                   s.stop(t + 86400);
@@ -4194,6 +4442,7 @@ registerProcessor("dj-limiter", Limiter);
             if (feedB) feedB.end = done;
             stopSources(b, T + 0.1);
             // ...and it plays on to its own end (it was to stop where the mashup ended; a source's last stop is the one it keeps)
+            a.balOver = false;
             for (const s of a.sources) {
               try {
                 s.stop(t + 86400);
@@ -4303,6 +4552,7 @@ registerProcessor("dj-limiter", Limiter);
           tail = echo.tail;
         } else if (move === "brake") {
           // A record brought to a stop: slower and lower until it stands still, quieter as it goes
+          balEnd(a, t0);
           for (const s of a.sources) {
             s.playbackRate.setValueAtTime(1, t0);
             s.playbackRate.linearRampToValueAtTime(0.03, end);
@@ -4312,6 +4562,7 @@ registerProcessor("dj-limiter", Limiter);
         } else if (move === "spin") {
           // A record spun back: the last seconds played backwards, fast at first and slowing, as the hand
           // lets go of it; gone by the line. (What it plays is those seconds turned round, made here.)
+          balEnd(a, t0);
           const sr = a.buffer.sampleRate;
           const p0 = Math.round(positionAt(a, t0 + 0.02) * sr);
           const n = Math.max(1, Math.min(p0, Math.round((2.4 * D + 0.6) * sr)));

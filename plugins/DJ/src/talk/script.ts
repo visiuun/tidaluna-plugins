@@ -9,6 +9,7 @@ import type { Segment, Track } from "../brain";
 import type { Persona } from "../config";
 import { readDoc, writeDoc } from "../native";
 import { putOff } from "../later";
+import { chatter, moreBack, moreNext, moreVerdicts } from "./chatter";
 
 type Tone = Persona["tone"];
 export type Moment =
@@ -1926,8 +1927,9 @@ const lookBack = (t: Track, f: TrackFacts | undefined, ctx: Context, gushed = fa
       kind: "back:verdict",
       group: "banter",
       weight: 0.8,
-      lines:
-        tone === "hype"
+      lines: [
+        ...moreVerdicts(tone),
+        ...(tone === "hype"
           ? [
               "What a tune!",
               "Okay, that went off!",
@@ -1968,7 +1970,8 @@ const lookBack = (t: Track, f: TrackFacts | undefined, ctx: Context, gushed = fa
             ? ["Acceptable.", "No complaints from me.", "I've heard worse. Today, even.", "That happened.", "Decent. Don't tell it I said so.", "A solid seven. Maybe eight.", "I didn't hate it."]
             : tone === "chill"
               ? ["That one sits nicely.", "Smooth.", "No notes.", "Easy listening, that.", "That one just floats.", "Nice and unhurried.", "Mm. Good one."]
-              : ["Good one, that.", "I like that one.", "That one always works.", "Lovely.", "That one never lets me down.", "I had a good time with that.", "A favourite of mine, that."],
+              : ["Good one, that.", "I like that one.", "That one always works.", "Lovely.", "That one never lets me down.", "I had a good time with that.", "A favourite of mine, that."]),
+      ],
     });
   }
   return usable(out);
@@ -2375,6 +2378,8 @@ const besides = (ctx: Context): Told[] => {
       ],
     });
   }
+  // ---- and the rest of what it talks about (questions, stories, opinions, dares, jokes...: see chatter.ts) ----
+  for (const c of chatter(tone, { name: n, dj, month: now.getMonth() })) out.push({ kind: c.kind, group: "banter", weight: c.weight, lines: c.lines });
   return usable(out);
 };
 
@@ -2460,6 +2465,7 @@ const between = (m: Extract<Moment, { type: "track" }>, ctx: Context) => {
           t === "hype" && prevShort && `That was ${pt}! ${pa}, take a bow.`,
           t === "hype" && prevShort && `${pa} with ${pt}, and I enjoyed every second.`,
           t === "hype" && prevShort && `${pt}! Yes! That was ${pa}.`,
+          ...moreBack(t, pa, prevShort && pt),
         ])
       : "";
   // ...and a word about it, about half the time (not what it thought of it, where it has just exclaimed over it)
@@ -2481,6 +2487,16 @@ const between = (m: Extract<Moment, { type: "track" }>, ctx: Context) => {
       t === "hype" && `I'm not done with ${a} yet. ${title}!`,
       t === "hype" && `${a} again, because why not! ${title}.`,
       t === "hype" && `One ${a} song is never enough. Here's ${title}.`,
+      `${a} once more: ${title}.`,
+      `Same artist, new song. ${title}.`,
+      `Sticking with ${a}. Here's ${title}.`,
+      `${a} isn't going anywhere yet. ${title}.`,
+      `One more from ${a}. It's called ${title}.`,
+      t === "hype" && `${a}, round two! ${title}.`,
+      t === "hype" && `Did you think I was done with ${a}? ${title}!`,
+      t === "dry" && `${a} again. I'm not out of ideas. ${title}.`,
+      t === "chill" && `Staying put with ${a}. ${title}.`,
+      t === "warm" && `A little more ${a}, I think. ${title}.`,
     ]);
   } else if (a) {
     next = one([
@@ -2536,6 +2552,7 @@ const between = (m: Extract<Moment, { type: "track" }>, ctx: Context) => {
       t === "hype" && `Here comes ${a}, and I'm excited!`,
       t === "hype" && `Ooh, ${a} is up next!`,
       t === "hype" && `Make some room for ${a}!`,
+      ...moreNext(t, a, short && title),
     ]);
   } else if (short) {
     next = one([
@@ -2551,6 +2568,14 @@ const between = (m: Extract<Moment, { type: "track" }>, ctx: Context) => {
       t === "hype" && `Here comes ${title}!`,
       t === "hype" && `Ooh, ${title}! Good one.`,
       t === "hype" && `Get ready for ${title}!`,
+      `Here comes ${title}.`,
+      `The next one's ${title}.`,
+      `Time for ${title}.`,
+      `And now, ${title}.`,
+      `${title}, coming up.`,
+      t === "hype" && `${title}! Yes!`,
+      t === "dry" && `${title}. That's its name.`,
+      t === "chill" && `Easing into ${title}.`,
     ]);
   } else {
     next = one([
@@ -2568,13 +2593,25 @@ const between = (m: Extract<Moment, { type: "track" }>, ctx: Context) => {
       t === "hype" && "On we go! I like this next one.",
       t === "hype" && "Here comes another! Keep up.",
       t === "hype" && "Ooh, wait until you hear this one.",
+      "Here's one more.",
+      "More music.",
+      "Right, next.",
+      "Another one, coming up.",
+      "Let's carry on.",
+      "And on we go.",
+      "Next one, then.",
+      t === "hype" && "Next one! Let's go!",
+      t === "hype" && "Don't go anywhere. This one's good.",
+      t === "dry" && "Next. You know how this works.",
+      t === "chill" && "Sliding into the next one.",
+      t === "warm" && "Here's another I think you'll like.",
     ]);
   }
-  // Something about it, nearly every time, and only what is actually known; and now and then something
+  // Something about it, more often than not, and only what is actually known; and often something
   // that isn't about a song at all (the line is kept to a few sentences: the more of one, the less of another)
   const milestone = besides(ctx).some((o) => o.once);
-  const about = tell(m.track, m.facts, ctx, 0.9, milestone || looked ? 0.05 : 0.25);
-  const extra = aside(ctx, milestone ? 1 : about ? (looked ? 0.12 : 0.3) : 0.6);
+  const about = tell(m.track, m.facts, ctx, 0.7, milestone || looked ? 0.05 : 0.2);
+  const extra = aside(ctx, milestone ? 1 : about ? (looked ? 0.15 : 0.4) : 0.85);
   return join(back, looked, next, about, extra);
 };
 
@@ -2599,8 +2636,14 @@ export const GENERIC = {
     "Let's go somewhere else.",
     "Something different, coming up.",
     "Right, new plan.",
+    "Okay, a different road.",
+    "Let's shake it up.",
+    "Something else it is.",
+    "Turning the page.",
+    "No problem. Something new.",
+    "Right, a change of mood.",
   ],
-  request: ["You got it.", "Good call.", "On it.", "Sure thing.", "Coming right up.", "Consider it done.", "Got it.", "Leave it with me.", "Right away.", "Good one. Give me a second."],
+  request: ["You got it.", "Good call.", "On it.", "Sure thing.", "Coming right up.", "Consider it done.", "Got it.", "Leave it with me.", "Right away.", "Good one. Give me a second.", "I can do that.", "Nice choice.", "One moment.", "Yes, let's.", "I'm on the case.", "Good shout."],
   signoff: [
     "That's it from me. Catch you next time.",
     "I'll leave it there. See you soon.",
@@ -2611,8 +2654,14 @@ export const GENERIC = {
     "And that's a wrap. See you next time.",
     "I'll hand you back now. Bye for now.",
     "That's all from me. Thanks for having me.",
+    "That's where I stop. Take care.",
+    "I'm off the decks. See you around.",
+    "That'll do from me. Until the next one.",
+    "Set's over. Thanks for staying.",
+    "I'll step back now. Enjoy the quiet.",
+    "That's the lot. Come back any time.",
   ],
-  hello: ["Hey, it's your DJ. Let's get into it.", "Your DJ here. Let's go.", "It's your DJ. Here we go.", "Your DJ, back on the decks.", "It's your DJ. Good to see you.", "Your DJ here, ready when you are."],
+  hello: ["Hey, it's your DJ. Let's get into it.", "Your DJ here. Let's go.", "It's your DJ. Here we go.", "Your DJ, back on the decks.", "It's your DJ. Good to see you.", "Your DJ here, ready when you are.", "Your DJ, reporting in.", "It's your DJ. Shall we?", "Your DJ here. Music's ready.", "Hello, it's your DJ."],
   // Around a mashup, which takes the better part of a minute to put together: asked for one; still at it; about to start; no luck
   mashStart: [
     "Ooh, a mashup. Give me a moment, I'm digging for something that fits this one.",
@@ -2623,6 +2672,9 @@ export const GENERIC = {
     "A mashup it is. Keep listening, I'll be right back with a second song.",
     "A mashup, then. Let me go looking for a match.",
     "Okay, mashup. I need to find the right second song first.",
+    "Mashup, coming up. First I need a song that agrees with this one.",
+    "A mashup. Good. Give me a moment to find the other half.",
+    "Let's put two songs together. I'll go and find the second.",
   ],
   mashWait: [
     "Still digging. It has to match in key and in tempo, or it's a train wreck.",
@@ -2632,22 +2684,26 @@ export const GENERIC = {
     "Hold on, still at it. This is the fiddly part.",
     "Still working on it. Two songs don't line up by themselves.",
     "Not long now. I'm getting the timing right.",
+    "Still here, still at it. Nearly.",
+    "Give me a little longer. It's coming together.",
+    "Almost. I'm fitting one singer over the other band.",
   ],
-  mashHere: ["Here it comes.", "Here we go. Two songs, one beat.", "And, mashup!", "Okay. Here's the mashup.", "This is it. Turn it up.", "Ready? Here it is.", "Here's the mashup. Listen for the second song.", "Two at once, starting now."],
+  mashHere: ["Here it comes.", "Here we go. Two songs, one beat.", "And, mashup!", "Okay. Here's the mashup.", "This is it. Turn it up.", "Ready? Here it is.", "Here's the mashup. Listen for the second song.", "Two at once, starting now.", "Got it. Here's the mashup.", "It's ready. Listen to this.", "Right. Two songs, together."],
   mashFail: [
     "No luck this time. Nothing fits this one cleanly enough. Try it on another song.",
     "Couldn't make that one work, sorry. Try another song.",
     "That one didn't come together. Ask me again on the next song.",
     "I couldn't find a match for this one. Try me on the next.",
     "Nothing lined up well enough, sorry. Another song might.",
+    "That one wouldn't fit with anything. Try me again on another song.",
   ],
 };
 export type GenericKind = keyof typeof GENERIC;
 // ...and the ones only a voice of a certain manner says, on top of those
 const OWN: Partial<Record<Tone, Partial<Record<GenericKind, string[]>>>> = {
   hype: {
-    switch: ["Ooh, a change! Let's do it.", "Switching it up! I love a plot twist.", "New direction! Hold on.", "Okay! Something completely different.", "You want different? I've got different!", "Plot twist!"],
-    request: ["Ooh, yes! On it.", "Great pick! Coming up.", "Love that. Give me a second!", "Yes! I was hoping you'd ask.", "Done! Well, nearly done. Hang on.", "Ooh, good one!"],
+    switch: ["Ooh, a change! Let's do it.", "Switching it up! I love a plot twist.", "New direction! Hold on.", "Okay! Something completely different.", "You want different? I've got different!", "Plot twist!", "Ooh, a swerve! Hold tight.", "Change of plan! I love it.", "Left turn! Here we go."],
+    request: ["Ooh, yes! On it.", "Great pick! Coming up.", "Love that. Give me a second!", "Yes! I was hoping you'd ask.", "Done! Well, nearly done. Hang on.", "Ooh, good one!", "Yes, yes, yes! On it.", "Oh, I like how you think!", "Right away! Great taste."],
     signoff: [
       "That's me! This was fun. Come back soon!",
       "And that's my set! You were great. See you next time.",
@@ -2657,8 +2713,11 @@ const OWN: Partial<Record<Tone, Partial<Record<GenericKind, string[]>>>> = {
       "Bye for now! I'll be right here when you want me.",
       "That's a wrap! I had the best time. See you soon.",
       "Okay, I'm done! Miss me a little.",
+      "That's me! Go and have a great one.",
+      "I'm out! That was a good one. See you soon!",
+      "Set's done! You were the best crowd. Bye!",
     ],
-    hello: ["Hey, it's your DJ! Let's have some fun.", "Your DJ's here! Let's go, let's go.", "It's your DJ! I've got so much to play you.", "Hi! It's your DJ. Ready when you are!"],
+    hello: ["Hey, it's your DJ! Let's have some fun.", "Your DJ's here! Let's go, let's go.", "It's your DJ! I've got so much to play you.", "Hi! It's your DJ. Ready when you are!", "Guess who! It's your DJ.", "Your DJ's back! Did you miss me?", "Hello, hello! Your DJ here."],
     mashStart: [
       "A mashup! Yes! Give me a moment, I need to find this song a dance partner.",
       "Ooh, mashup time! Let me dig for something in the same key.",

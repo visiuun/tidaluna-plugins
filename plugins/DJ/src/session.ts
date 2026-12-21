@@ -170,6 +170,9 @@ const used = <T>(list: T[], tool: T) => {
 let status: Status = { phase: "off", talking: false };
 const listeners = new Set<(s: Status) => void>();
 export const getStatus = () => status;
+/** The singer and the rest of the playing song, percent of what they are (see VOCALS AND MUSIC in the session) */
+const balance = { vocals: 100, music: 100 };
+const balanceOn = () => balance.vocals !== 100 || balance.music !== 100;
 export const onStatus = (fn: (s: Status) => void) => {
   listeners.add(fn);
   return () => void listeners.delete(fn);
@@ -578,6 +581,56 @@ class Session {
   applyVoiceVolume() {
     return this.mixer.setVoiceVolume(settings.voiceVolume ?? 100).catch(() => {});
   }
+  // ------------------ VOCALS AND MUSIC ------------------
+  // The singer and the rest of the song at levels of their own (the two small sliders by the full screen's volume: see
+  // VOCALS AND MUSIC in mixer.page.js). The mixer says which piece of what is playing it wants the voice of next, and
+  // that one is taken out: a few pieces ahead of where the song is, for as long as either slider is off its top.
+  private balancing = false;
+  applyBalance() {
+    void this.mixer.setBalance(balance.vocals / 100, balance.music / 100);
+    if (balanceOn()) void this.balanceLoop();
+  }
+  private async balanceLoop() {
+    if (this.balancing) return;
+    this.balancing = true;
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const tag = `bal${Date.now().toString(36)}`;
+    let jobs = 0;
+    let fails = 0;
+    let told = false;
+    try {
+      while (!this.stopped && !this.mixer.gone && balanceOn()) {
+        if (!this.mixer.running) {
+          await wait(500);
+          continue;
+        }
+        try {
+          const { want } = await this.mixer.balWant();
+          if (!want) {
+            await wait(400);
+            continue;
+          }
+          const engine = await prepareSeparator();
+          if (!told) {
+            told = true;
+            log(`Vocals ${balance.vocals}%, music ${balance.music}%: the voice is taken out of what plays (${engine.backend === "webgpu" ? "on the graphics card" : "on the processor"})`);
+          }
+          const job = `${tag}j${jobs++}`;
+          // (with what is around it, for the separator to hear: see STEM_MARGIN)
+          const out = await this.mixer.stemOut(job, { id: want.id }, want.from - STEM_MARGIN, want.to + STEM_MARGIN);
+          await separate(job);
+          await this.mixer.balGive(job, want.id, want.index, want.from - out.from);
+          fails = 0;
+        } catch (err) {
+          // (a song that was unloaded meanwhile, the separator closing: tried again, more and more slowly)
+          if (++fails === 3) warn("Couldn't take the voice out of what plays (vocals and music sliders)", err);
+          await wait(Math.min(15_000, 500 * 2 ** Math.min(fails, 5)));
+        }
+      }
+    } finally {
+      this.balancing = false;
+    }
+  }
   /** Has TIDAL's player hold its device in shared mode while the DJ plays (see shareDevice in tidal.ts) */
   private async shareDevice() {
     if (!(await this.link.shareDevice())) return;
@@ -590,7 +643,10 @@ class Session {
   /** Keeps the mixer on the device TIDAL plays out of */
   private async syncOutput() {
     if (this.outBusy || this.mixer.gone) return;
-    if (this.outKey === undefined) void this.applyVoiceVolume();
+    if (this.outKey === undefined) {
+      void this.applyVoiceVolume();
+      this.applyBalance();
+    }
     const key = this.link.output().name ?? "";
     const reopen = this.reopenAt > 0 && Date.now() >= this.reopenAt;
     if (key === this.outKey && !reopen) return;
@@ -1338,7 +1394,8 @@ class Session {
    */
   private sungFor?: string;
   private trySung(cur: Playing, next: Item, prep: Prep, pos: number, now: number) {
-    if (!settings.vocalMixes || settings.mixing !== "auto" || this.immediate || prep.sung || prep.mash || prep.working) return;
+    // (not with the singer or the band turned down: a vocal transition is the singer on their own)
+    if (!settings.vocalMixes || settings.mixing !== "auto" || this.immediate || prep.sung || prep.mash || prep.working || balanceOn()) return;
     if (this.mashing || this.mashNext || this.piecing || this.alt?.building || now < this.mashUntil) return;
     // (mashup mode has the first go)
     if (!this.follow && settings.mashupMode && this.autoMashFor !== cur.item.track.id) return;
@@ -3390,6 +3447,12 @@ export const skip = () => session?.skip();
 export const voiceLevel = () => session?.voiceLevel() ?? 0;
 /** The voice volume setting changed */
 export const applyVoiceVolume = () => void session?.applyVoiceVolume();
+/** How loud the singer and the rest of the playing song are, percent (the full screen's two small sliders). Back at 100 with every start of TIDAL */
+export const getBalance = () => ({ ...balance });
+export const setBalance = (part: "vocals" | "music", percent: number) => {
+  balance[part] = Math.max(0, Math.min(100, Math.round(percent)));
+  session?.applyBalance();
+};
 /** What the full-screen view shows (see stage.ts): nothing while the DJ is off */
 export const getStage = () => (session && !session.stopped ? session.stage() : undefined);
 /** The other version of the mashup that is playing (see Session.flipMashup) */

@@ -7,7 +7,7 @@ import { unloads } from "./index.safe";
 import { every, later } from "./later";
 import { persona, settings } from "./config";
 import { dropOwnUpcoming, underNowPlaying } from "./tidal";
-import { applyTransitionOnly, flipMashup, getMash, getStage, getWaveform, getStatus, isActive, markUnloaded, mashup, onStatus, resumeCarried, seekTo, setTransitionOnly, shareCode, skip, startSession, stopMashup, stopSession, switchUp } from "./session";
+import { applyTransitionOnly, flipMashup, getBalance, getMash, getStage, getWaveform, getStatus, isActive, markUnloaded, mashup, onStatus, resumeCarried, seekTo, setBalance, setTransitionOnly, shareCode, skip, startSession, stopMashup, stopSession, switchUp } from "./session";
 import { mountStage } from "./stage";
 import { resetVoiceQueue } from "./talk/voice";
 import { stopVoiceEngine } from "./native";
@@ -94,6 +94,8 @@ const stage = mountStage(unloads, {
       tidalAction("playbackControls/SET_VOLUME", { volume: Math.max(0, Math.min(100, Math.round(p))) });
     },
   },
+  // (the singer and the rest of the song at levels of their own: the mixer's doing, so only while it is what plays)
+  balance: { now: getBalance, set: setBalance, usable: () => getStatus().phase === "playing" },
   stop: () => void stopSession("stopped from the full screen"),
   // What other plugins bring to the full screen (it shows through to them: see THROUGH in stage.ts)
   guests: () => ({ backdrop: settings.stageBackdrop !== false, lyrics: settings.stageLyrics !== false, cover3d: settings.stageCover3d !== false }),
