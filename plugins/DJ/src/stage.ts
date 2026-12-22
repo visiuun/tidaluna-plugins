@@ -1719,7 +1719,8 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   // A waveform is a thousand bars, each in two strengths and two halves, drawn afresh every frame. Each bar drawn on
   // its own, with a colour of its own, was a third of everything the page did while the full screen was up (measured
   // in TIDAL, 2026-12-22). So the bars of a lane are sorted by how strongly they are lit, in steps too fine to see,
-  // and all of one strength are drawn in one go: x, top and height of each, the faint peaks first, then the middles.
+  // and all of one strength are drawn one after the other, the colour set once for them: x, top and height of each,
+  // the faint peaks first, then the middles.
   const BAR_LEVELS = 64;
   const HALVES: Half[] = ["top", "low"];
   const barsOf: number[][] = Array.from({ length: 2 * (BAR_LEVELS + 1) }, () => []);
@@ -1839,9 +1840,11 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
         const strong = k > BAR_LEVELS;
         const a = ((strong ? k - BAR_LEVELS - 1 : k) / BAR_LEVELS) * (strong ? 1 : 0.45);
         g.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${a.toFixed(3)})`;
-        g.beginPath();
-        for (let i = 0; i < b.length; i += 3) g.rect(b[i], b[i + 1], col - 0.6, b[i + 2]);
-        g.fill();
+        // (each bar as a rectangle of its own, NOT all of them as one path: a path of a thousand rectangles is
+        // quick to write down and slow to draw. TIDAL's graphics process took 107 ms over each frame's, and the
+        // full screen ran at 10 frames a second: 1.21.1, measured in TIDAL on 2026-12-22. Rectangles of one colour
+        // in a row are drawn together by the browser itself.)
+        for (let i = 0; i < b.length; i += 3) g.fillRect(b[i], b[i + 1], col - 0.6, b[i + 2]);
       }
       // what the halves are, at the start of the lane
       if (pair) {
