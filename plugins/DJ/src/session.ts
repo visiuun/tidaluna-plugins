@@ -3,6 +3,7 @@
 // transition and talk break, and follows what you do with TIDAL's own controls.
 import type { Analysis } from "./audio/analysis";
 import { closeAnyMixer, Mixer, type Clip, type Deck, type Loaded, type MashFit, type MashSide } from "./audio/mixer";
+import { everyHeard, hasLead, heardIn, known, meet, sung, SUNG, wayRound, type Heard } from "./audio/meet";
 import { HOOK_BEATS, hookLines, planHook, planNow, planTransition, type MashWay, type Mixing, type Move, type Plan, type Recent, type Style } from "./audio/plan";
 import { BAL_LAP, BAL_PARTS_MARGIN, BAL_PIECE, BAL_VOICE_MARGIN, prepareParts, prepareSeparator, separate, separatorProgress, STEM_MARGIN, STEM_PIECE, takeApart } from "./audio/stems";
 import {
@@ -363,19 +364,7 @@ export const mashGrid = (an: Analysis, from = 0): { period: number; bar0: number
   return { period: best.slope / 4, bar0: best.at, phrase: (((an.phrasePhase - best.m0) % 4) + 4) % 4, last: Math.min(an.lastSound, best.at + best.slope * (best.m1 - best.m0)), kick: false };
 };
 
-// A stretch counts as sung when the voice is 0.15 of the sound or more in four of every ten seconds.
-// (That is low for a lead vocal, which is usually over half: but of a processed voice, chopped or
-// through a vocoder, the separator only gets part, and such a song is still one with a singer.
-// What comes out faint is brought up where it is used: see the voice's level in the mixer.)
-const SUNG = 0.15;
-const sung = (voice: number[]) => voice.filter((v) => v >= SUNG).length / Math.max(1, voice.length) >= 0.4;
 const tenths = (voice: number[]) => voice.map((v) => Math.min(9, Math.round(v * 10))).join("");
-// A singer to build a mashup on is more than that: a lead voice, 0.3 of the sound or more in nearly
-// half of the seconds heard. Vocal chops and samples come out at 0.2 or so, and a mashup made of
-// those is two instrumentals with what the separator left behind brought up to the level of a
-// singer (it sounded like it).
-const LEAD = 0.3;
-const hasLead = (voice: number[]) => voice.length >= 4 && voice.filter((v) => v >= LEAD).length / voice.length >= 0.45;
 // (The other song is left with its own ending to play, not joined so late that it is nearly over)
 // (...and with its beat read at double or half time where that is what brings it within reach of
 // this one's: a voice at 87 over drum and bass at 174. Its bars are then half or twice as long,
@@ -387,36 +376,6 @@ const otherSide = (an: Analysis, g: NonNullable<ReturnType<typeof mashGrid>>, be
   if (fold === -1) return { ...s, period: s.period * 2, bar0: s.bar0 + (s.phrase % 2) * 4 * s.period, phrase: (s.phrase - (s.phrase % 2)) / 2, every: 2 };
   return s;
 };
-/** Which way round a mashup is, by who was heard singing in its build (see the comment where a mashup is put together) */
-const wayRound = (fit: MashFit, heardA: number[], heardB: number[], named: boolean) => {
-  const singsA = sung(heardA);
-  const singsB = sung(heardB);
-  const leadA = hasLead(heardA);
-  const leadB = hasLead(heardB);
-  const share = (voice: number[]) => voice.filter((v) => v >= LEAD).length / Math.max(1, voice.length);
-  // (...and is more of a voice: what the separator takes for one in a song without a singer, the lead of a
-  // synth, comes out a smaller share of the sound than a singer does)
-  const mean = (voice: number[]) => voice.reduce((x, y) => x + y, 0) / Math.max(1, voice.length);
-  const theirs = fit.halves[0] + 0.1 * share(heardB) + 0.3 * mean(heardB);
-  const ours = fit.halves[1] + 0.1 * share(heardA) + 0.3 * mean(heardA);
-  let way: MashWay;
-  let bed: "a" | "b";
-  if (leadA) {
-    way = singsB ? "voice" : "carry";
-    bed = leadB && theirs > ours + 0.05 ? "a" : "b";
-  } else if (leadB) {
-    way = "voice";
-    bed = "a";
-  } else if (named) {
-    way = singsA ? (singsB ? "voice" : "carry") : singsB ? "voice" : "layer";
-    bed = singsA ? "b" : "a";
-  } else {
-    way = "layer";
-    bed = "b";
-  }
-  return { way, bed, theirs, ours };
-};
-
 /** About how many seconds the search for the other song takes (see mashLead for what comes after it) */
 const MASH_LEAD = 30;
 /**
@@ -2397,10 +2356,51 @@ class Session {
       /** This song's pieces for `bars` bars of mashup from `pos` of it */
       const rangeA = (pos: number, bars: number) => [Math.floor(((pos - Math.max(ease, HOOK_BEATS * beat) - 0.25) * sr - A.base) / STEM_PIECE), Math.ceil(((pos + bars * bar + 0.3) * sr - A.base) / STEM_PIECE)] as const;
 
-      /** Whether this song has such a singer, going by what has been taken out of it so far (undefined: too little to say) */
-      const leadHere = () => {
-        const known = [...A.voice.values()].flat();
-        return known.length >= 10 ? hasLead(known) : undefined;
+      // Where the two meet, and that one of them sings there (see meet.ts): the other song is listened to where the
+      // matcher would have it, a piece at a time, and what was heard of it is kept with it. (The voices themselves
+      // aren't: it is moved to this song's tempo before it is taken apart to be played.)
+      const voiceOfA: Heard = { base: A.base / sr, span: pieceS, pieces: A.voice };
+      type Ears = Heard & { level: Map<number, number[]> };
+      const ears = (): Ears => ({ base: 0, span: pieceS, pieces: new Map(), level: new Map() });
+      let probes = 0;
+      const place = async (partner: Track, b: Analysis, gridB: NonNullable<ReturnType<typeof mashGrid>>, heard: Ears, from: () => number, rounds: number, seconds: number, most?: number) => {
+        const probe = stems(`${tag}p${probes++}`, { id: partner.id }, 0, false);
+        const by = Date.now() + seconds * 1000;
+        let start = from();
+        const lastB = Math.floor((b.lastSound * sr) / STEM_PIECE) - 1;
+        const hear = async (s: Stems, i: number) => {
+          if (i < 0 || i > (s === A ? lastA : lastB)) return false;
+          setStatus({ busy: `Listening for a singer in ${s === A ? track.title : partner.title}`, busyTrack: partner.id });
+          waitedFor++;
+          try {
+            const voice = await pieceOf(s, i);
+            if (s === probe) {
+              heard.pieces.set(i, voice);
+              heard.level.set(i, s.level.get(i) ?? []);
+              void this.mixer.stemDrop(probe.name);
+            }
+            return true;
+          } catch (err) {
+            warn(`Mashup: couldn't listen to ${s === A ? track.title : partner.title}`, err);
+            return false;
+          } finally {
+            waitedFor--;
+          }
+        };
+        const found = await meet({
+          match: () => ((start = from()), this.mixer.mashMatch(track.id, partner.id, { ...sideA(start), most }, { ...otherSide(b, gridB, beat), heard: everyHeard(heard) }, !!query)),
+          a: voiceOfA,
+          b: heard,
+          hearA: (i) => hear(A, i),
+          hearB: (i) => hear(probe, i),
+          // (listening took a while, and the song played on: a place that is too close by now is looked for again. What
+          // has been listened to needn't be again, so that much of the lead, and a little of its slack, can go)
+          inTime: (fit) => fit.aPos >= from() - 3 - 2 * pieceSeconds,
+          rounds,
+          goOn: () => still() && Date.now() < by,
+        });
+        void this.mixer.stemDrop(probe.name);
+        return { ...found, start };
       };
 
       let candidates: Track[];
@@ -2425,74 +2425,85 @@ class Session {
       // A mashup needs a singer, so each one that passes is listened to as well: two pieces of it
       // through the separator, from where the two would meet (six seconds of work). The search goes on
       // until there is a pair with a singer in it, this song's or the other's.
-      type Pick = { track: Track; loaded: Loaded; quality: number; /** it has a singer where the two would meet (undefined: not listened to) */ voiced?: boolean };
+      type Pick = { track: Track; loaded: Loaded; quality: number; heard: Ears; /** one of the two sings where they would meet (undefined: not listened to) */ voiced?: boolean };
       let picks: Pick[] = [];
       let why: MashFit["why"];
-      const searching = Date.now();
-      const spent = () => Date.now() - searching;
       const rank = (p: Pick) => p.quality + (p.voiced ? 0.3 : 0);
-      const withSinger = () => picks.some((p) => p.voiced) || (picks.length > 0 && leadHere() === true);
       // (how long the search may go on for a pair with a singer in it: 22 seconds, and up to twice that
       // where the song has so much left that fifty bars of mashup would still follow)
       const patience = Math.max(22000, Math.min(45000, (endA - here() - MASH_LEAD - 50 * bar) * 1000));
-      for (const [i, c] of candidates.entries()) {
-        if (!still()) return movedOn();
-        // (once there is one that will do, a little longer for a better one, no more)
-        if (spent() > (withSinger() ? 9000 : patience)) break;
-        if (!enough(10)) break;
-        setStatus({ busy: `Trying it with ${c.title}`, busyTrack: c.id });
-        let loaded: Loaded;
-        try {
-          const job = fetch(c);
-          for (const ahead of candidates.slice(i + 1, i + 3)) void fetch(ahead);
-          loaded = await job;
-        } catch (err) {
-          warn(`Mashup: couldn't load ${c.title}`, err);
-          continue;
-        }
-        if (!still()) return movedOn();
-        const b = loaded.analysis;
-        const gridB = mashGrid(b);
-        if (!gridB) {
-          log(`Mashup: ${c.title} has no steady beat`);
-          why ??= "tempo";
-          this.dropExtra(c.id);
-          continue;
-        }
-        // (How well the two go together is judged on the stretch they would actually play together)
-        const fit = await this.mixer.mashMatch(track.id, c.id, sideA(here() + 10 + mashLead(bar) + pre), otherSide(b, gridB, beat), !!query);
-        const verdict = fit.ok ? mashVerdict(fit) : undefined;
-        log(`Mashup: ${track.title} × ${c.title}: ${describeFit(fit)}${verdict ? `: ${verdict.ok ? "yes" : `no (${verdict.why})`}, quality ${verdict.quality.toFixed(2)}` : ""}`);
-        // (A song you named is taken as it comes; one the DJ picks has to be in key and on the beat)
-        if (verdict && (query || verdict.ok)) {
+      const searching = Date.now();
+      let next = 0;
+      /** Goes on down the list from where it was left, until there is something to try (into `picks`) */
+      const look = async () => {
+        const began = Date.now();
+        picks = [];
+        while (next < candidates.length) {
+          const c = candidates[next];
+          if (!still()) return;
+          // (once there is one that will do, a little longer for a better one, no more)
+          if (picks.some((p) => p.voiced) ? Date.now() - began > 9000 : Date.now() - searching > patience) break;
+          if (!enough(10)) break;
+          next++;
+          setStatus({ busy: `Trying it with ${c.title}`, busyTrack: c.id });
+          let loaded: Loaded;
+          try {
+            const job = fetch(c);
+            for (const ahead of candidates.slice(next, next + 2)) void fetch(ahead);
+            loaded = await job;
+          } catch (err) {
+            warn(`Mashup: couldn't load ${c.title}`, err);
+            continue;
+          }
+          if (!still()) return;
+          const b = loaded.analysis;
+          const gridB = mashGrid(b);
+          if (!gridB) {
+            log(`Mashup: ${c.title} has no steady beat`);
+            why ??= "tempo";
+            this.dropExtra(c.id);
+            continue;
+          }
+          // (How well the two go together is judged on the stretch they would actually play together)
+          const from = () => here() + 10 + mashLead(bar) + pre;
+          const heard = ears();
+          let fit = await this.mixer.mashMatch(track.id, c.id, sideA(from()), otherSide(b, gridB, beat), !!query);
+          let verdict = fit.ok ? mashVerdict(fit) : undefined;
+          const tell = (what: string) => log(`Mashup: ${track.title} × ${c.title}${what}: ${describeFit(fit)}${verdict ? `: ${verdict.ok ? "yes" : `no (${verdict.why})`}, quality ${verdict.quality.toFixed(2)}` : ""}`);
+          tell("");
           let voiced: boolean | undefined;
-          if (!query && fit.ok) {
-            setStatus({ busy: `Listening for a singer in ${c.title}`, busyTrack: c.id });
-            waitedFor++;
+          if (!query && verdict?.ok) {
+            // (one that goes with this song is listened to; where nobody sings, another place or two in it are tried)
             try {
               await engine;
-              const probe = stems(`${tag}p${i}`, { id: c.id }, Math.max(0, Math.round(fit.bPos * sr)), false);
-              const heard: number[] = [];
-              for (const k of [0, 2]) heard.push(...(await pieceOf(probe, k).catch(() => [] as number[])));
-              void this.mixer.stemDrop(probe.name);
-              if (heard.length) voiced = hasLead(heard);
-              log(`Mashup: ${c.title} ${voiced ? "has a singer" : "has no singer to speak of"} there (voice in each second sampled, in tenths: ${tenths(heard)})`);
+              const at = fit.ok ? fit.landB : 0;
+              const placed = await place(c, b, gridB, heard, from, 3, 7);
+              if (!still()) return;
+              voiced = placed.sings;
+              if (placed.fit.ok && Math.abs(placed.fit.landB - at) > 1) {
+                fit = placed.fit;
+                verdict = mashVerdict(fit);
+                tell(", in another place");
+              }
+              log(`Mashup: ${voiced ? "there is a singer" : "nobody sings"} where ${track.title} and ${c.title} would meet (${placed.rounds} place${placed.rounds === 1 ? "" : "s"} looked at)`);
             } catch (err) {
               warn(`Mashup: couldn't listen to ${c.title}`, err);
-            } finally {
-              waitedFor--;
             }
-            if (!still()) return movedOn();
           }
-          picks.push({ track: c, loaded, quality: verdict.quality, voiced });
-          picks.sort((x, y) => rank(y) - rank(x));
-          for (const dropped of picks.splice(3)) this.dropExtra(dropped.track.id);
-        } else {
-          why ??= verdict?.why ?? fit.why;
-          this.dropExtra(c.id);
+          if (!still()) return;
+          // (A song you named is taken as it comes; one the DJ picks has to be in key and on the beat)
+          if (verdict && (query || verdict.ok)) {
+            picks.push({ track: c, loaded, quality: verdict.quality, heard, voiced });
+            picks.sort((x, y) => rank(y) - rank(x));
+            for (const dropped of picks.splice(3)) this.dropExtra(dropped.track.id);
+          } else {
+            why ??= verdict?.why ?? fit.why;
+            this.dropExtra(c.id);
+          }
+          if (picks[0] && picks[0].quality >= MASH_GREAT && (query || picks[0].voiced)) break;
         }
-        if (picks[0] && picks[0].quality >= MASH_GREAT && (query || picks[0].voiced || leadHere() === true)) break;
-      }
+      };
+      await look();
       if (!still()) return movedOn();
       if (picks.length) {
         setStatus({ busy: "Getting the vocal separator ready" });
@@ -2548,13 +2559,27 @@ class Session {
       const reach = (pos: number) => cur.deck.timeAt(pos - pre) - this.mixer.now;
 
       // The best of the songs that fit is the one (the next best, if it turns out there is no room for
-      // it). One the DJ picked itself should have a singer in one of the two: if this song has none
-      // and the other doesn't either, the next best is tried, and only when none of them sings is it
-      // the best one after all, the two bands on top of each other.
+      // it). One the DJ picked itself should have a singer in one of the two; where none of those that were found
+      // comes to anything, the search goes on down the list (it used to give up there, with most of the list
+      // never tried), and only at the end of that is the best of them taken with whatever voice there is (`plain`).
       // (`most`: tried again with a shorter build, the voices for the longer one not being there in time)
-      const tries: { pick: Pick; plain: boolean; most?: number }[] = [...picks.map((pick) => ({ pick, plain: !!query || picks.length === 1 })), ...(query || picks.length < 2 ? [] : [{ pick: picks[0], plain: true }])];
+      const tries: { pick: Pick; plain: boolean; most?: number }[] = picks.map((pick) => ({ pick, plain: !!query }));
       const failed = new Set<Pick>();
-      for (let n = 0; n < tries.length; n++) {
+      let fallback = picks[0] as Pick | undefined;
+      let ended = !!query;
+      for (let n = 0; ; n++) {
+        if (n >= tries.length) {
+          if (ended || !still()) break;
+          await look();
+          if (!still()) return movedOn();
+          fallback ??= picks[0];
+          if (picks.length) tries.push(...picks.map((pick) => ({ pick, plain: false })));
+          else {
+            ended = true;
+            if (fallback) tries.push({ pick: fallback, plain: true });
+          }
+          if (n >= tries.length) break;
+        }
         const { pick, plain, most } = tries[n];
         if (failed.has(pick)) continue;
         if (!still()) return movedOn();
@@ -2562,11 +2587,8 @@ class Session {
         if (!enough(0)) break;
         const partner = pick.track;
         const b = pick.loaded.analysis;
-        // (a song that was heard to have no singer, with one that has none either: no mashup of voices
-        // will come of it. It is passed over, and should it be all there is, its band goes on top of
-        // this one's without being listened to a second time, which is a quarter of a minute)
-        const voiceless = !query && pick.voiced === false && leadHere() === false;
-        if (voiceless && !plain) continue;
+        // (nobody was heard singing where the two would meet: only if there is nothing better)
+        if (pick.voiced === false && !plain) continue;
         setStatus({ busy: `Putting it together with ${partner.title}`, busyTrack: partner.id });
         // Where: on the best line to land on (see mashMatch in mixer.page.js), from as soon as what has to
         // be there by then can be: the other song at this one's tempo, two pieces of its voice to hear
@@ -2575,7 +2597,11 @@ class Session {
         const lead = mashLead(bar);
         const gridB = mashGrid(b);
         if (!gridB) continue;
-        const fit = await this.mixer.mashMatch(track.id, partner.id, { ...sideA(here() + lead + pre), most }, otherSide(b, gridB, beat), !!query, true);
+        // (a song you named is looked through for as long as it takes to find its singer, within reason)
+        const placed = await place(partner, b, gridB, pick.heard, () => here() + lead + pre, query ? 10 : 4, query ? 14 : 7, most);
+        if (!still()) return movedOn();
+        const fit = placed.fit.ok ? await this.mixer.mashMatch(track.id, partner.id, { ...sideA(placed.start), most }, { ...otherSide(b, gridB, beat), heard: everyHeard(pick.heard) }, !!query, true) : placed.fit;
+        if (query && fit.ok) log(`Mashup: ${track.title} × ${partner.title}, where it would play: ${describeFit(fit)}: ${placed.sings ? "there is a singer there" : "nobody sings there"} (${placed.rounds} place${placed.rounds === 1 ? "" : "s"} looked at)`);
         if (!fit.ok) {
           why = fit.why;
           continue;
@@ -2591,6 +2617,7 @@ class Session {
         // (the build, and the bars this song's singer may ride on for over the other's drop)
         const whole = fit.bars1 + fit.bars2;
         const hold = pre + whole * bar;
+        const build0 = fit.bars1 * bar;
         const x0 = Math.round((fit.bPos - pre * fit.speed) * sr);
         const moved = Math.abs(fit.speed - 1) > 2e-5 || Math.abs(fit.pitch - 1) > 2e-5;
         let stretchKey: string | undefined;
@@ -2613,14 +2640,17 @@ class Session {
         // Who sings in the build decides which way round it is, and what has to be taken out at all.
         // The other song: its first two pieces, and if nobody sings in those, one from further on
         // (they are pieces the mashup needs anyway, if it sings)
-        if (!voiceless) setStatus({ busy: `Listening for a singer in ${partner.title}`, busyTrack: partner.id });
-        const heardB: number[] = [];
-        const loudB: number[] = [];
+        // (where it has been listened to already, while the place was looked for, that is what it goes by)
+        const b0 = fit.landB - build0 * fit.speed;
+        const heardOnce = known(pick.heard, b0, fit.landB);
+        const heardB = heardOnce ? heardIn(pick.heard, b0, fit.landB) : [];
+        const loudB = heardOnce ? heardIn(pick.heard, b0, fit.landB, pick.heard.level) : [];
+        if (!heardOnce) setStatus({ busy: `Listening for a singer in ${partner.title}`, busyTrack: partner.id });
         const heardA: number[] = [];
         // (nothing is made ahead meanwhile: these are waited for)
         waitedFor++;
         try {
-          for (const i of voiceless ? [] : new Set([0, Math.min(1, allB - 1), Math.max(1, Math.min(allB - 1, Math.floor(allB * 0.4)))])) {
+          for (const i of heardOnce ? [] : new Set([0, Math.min(1, allB - 1), Math.max(1, Math.min(allB - 1, Math.floor(allB * 0.4)))])) {
             if (i > 1 && sung(heardB)) break;
             const voice = await pieceOf(B, i);
             const from = i === 0 ? Math.floor(pre) : 0;
@@ -2655,14 +2685,15 @@ class Session {
         // whatever voice it has.)
         const leadB = hasLead(heardB);
         const leadA = hasLead(heardA);
-        const { way, bed: round, theirs, ours } = wayRound(fit, heardA, heardB, !!query);
+        const { way, bed: round, theirs, ours } = wayRound(fit, heardA, heardB, plain);
         // (it starts with the one who sings first: from then on the two take turns where one rests, see the transition)
         const first = (s: Stems, from: number) => {
           const heard = [...s.voice].flatMap(([i, v]) => v.filter((_, k) => { const t = (s.base + i * STEM_PIECE) / sr + k; return t >= from - 0.5 && t < from + 8 * bar - 1; })); // prettier-ignore
           return heard.length >= 4 ? sung(heard) : undefined;
         };
         const firstA = first(A, fit.aPos);
-        const firstB = first(B, B.base / sr + pre);
+        const firstOfB = heardIn(pick.heard, b0, b0 + 8 * bar * fit.speed);
+        const firstB = first(B, B.base / sr + pre) ?? (firstOfB.length >= 4 ? sung(firstOfB) : undefined);
         const bed = way !== "voice" ? round : round === "b" && firstA === false && firstB ? "a" : round === "a" && firstB === false && firstA ? "b" : round;
         log(
           `Mashup: ${partner.title} ${leadB ? "has a singer" : singsB ? "has a voice in it, no singer to speak of" : "doesn't sing"} in its build (voice in each second sampled, in tenths: ${tenths(heardB)}), ${track.title} ${leadA ? "has one" : singsA ? "has a voice in it, no singer" : "doesn't sing"} in its own (${tenths(heardA)})${
@@ -2676,6 +2707,8 @@ class Session {
         if (way !== "voice") void this.mixer.stemDrop(B.name);
         // (...and two bands on top of each other have to be in one key as they are)
         if (way === "layer" && (!plain || cents)) {
+          log(`Mashup: not ${partner.title}: nobody sings where the two would meet${cents ? ", and the two bands aren't in one key as they are" : ""}`);
+          why = "voice";
           leave();
           continue;
         }
@@ -2879,6 +2912,8 @@ class Session {
           : !query
             ? why === "drums"
               ? "Nothing that is in key with this one sits on its beat cleanly enough. Try another song, or name one"
+              : why === "voice"
+                ? "Nothing that goes with this one has a singer where the two would meet. Try another song, or name one"
               : "Nothing around this one is in key with it cleanly enough for a mashup. Try another song, or name one"
             : why === "tempo"
               ? `${name} is too far from this one in tempo to mash up`
@@ -2886,7 +2921,9 @@ class Session {
                 ? `No stretch of ${name} is long enough to go with what is left of this song`
                 : why === "tuning"
                   ? `${name} can't be brought in tune with this one`
-                  : `${name} couldn't be mashed up with this one`,
+                  : why === "voice"
+                    ? `Nobody sings where ${name} and this one would meet, and a mashup needs a singer. Try it at another point in the song`
+                    : `${name} couldn't be mashed up with this one`,
       );
     } catch (err) {
       warn("Mashup failed", err);

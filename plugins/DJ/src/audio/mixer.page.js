@@ -2402,7 +2402,8 @@ registerProcessor("dj-limiter", Limiter);
    *         dsp.js) } (positions in seconds: `from` is where the build may start in A at the soonest, `last`
    *         where each track's music ends); A.stems: the name its voice is kept under as far as it has been
    *         taken out (see stemIn), for knowing where it sings; A.horizon: how far ahead it may land (seconds);
-   *         A.hurry: it was asked for, and is waited for: the sooner it starts the better, by a lot
+   *         A.hurry: it was asked for, and is waited for: the sooner it starts the better, by a lot;
+   *         B.heard: how much of B is voice, [second, share], as far as it has been listened to (see meet.ts)
    *   free: the second track was asked for by name: it is taken further in tempo and pitch to fit
    *   exact: the drums are lined up to the fraction of a millisecond (takes a few seconds; for the pair
    *         that is going to be played)
@@ -2559,15 +2560,27 @@ registerProcessor("dj-limiter", Limiter);
       const set = A.stems && stemSets.get(A.stems);
       if (set) for (const p of set.pieces.values()) if (p.share) for (let s = 0; s < p.share.length; s++) voiceA.push({ t: (p.from + s * ctx.sampleRate) / ctx.sampleRate, v: p.share[s] });
     }
-    const sungA = (t0, t1) => {
+    const voiceB = (B.heard || []).map(([t, v]) => ({ t, v }));
+    const sungIn = (voice, t0, t1) => {
       let known = 0;
       let sung = 0;
-      for (const x of voiceA) {
+      for (const x of voice) {
         if (x.t < t0 - 0.5 || x.t >= t1 - 0.5) continue;
         known++;
         if (x.v >= 0.3) sung++;
       }
-      return known >= 0.5 * (t1 - t0) ? sung / known : undefined;
+      return known >= 0.45 * (t1 - t0) ? sung / known : undefined;
+    };
+    const sungA = (t0, t1) => sungIn(voiceA, t0, t1);
+    // (...and where B sings, the same way: nothing is known of that until it has been listened to, see meet.ts)
+    const sungB = (t0, t1) => (voiceB.length ? sungIn(voiceB, t0, t1) : undefined);
+    // What a singer in the build is worth: A's, as far as that is known. Where B has been listened to there as well, it is
+    // whichever of the two sings: with a singer in neither there is no mashup to be had there (two bands on top of each
+    // other), and any place that hasn't been listened to yet is a better bet
+    const singerIn = (a, b) => {
+      if (b === undefined) return a === undefined ? 0 : a >= 0.5 ? 0.2 : a >= 0.25 ? 0.05 : -0.1;
+      const most = Math.max(a === undefined ? 0 : a, b);
+      return most >= 0.45 ? 0.2 : a === undefined ? -0.1 : -0.15 - 0.6 * (1 - most / 0.45);
     };
 
     // The bars around a landing: BEFORE before it (the build is the last 8 to 48 of those) and AFTER after it. Bar
@@ -2663,20 +2676,24 @@ registerProcessor("dj-limiter", Limiter);
     // out of nothing is worth most, and landing it on A's own drop is what makes the two one song); a
     // singer in A's build, where that is known; and the sooner the better.
     const KIND_A = { drop: 0.22, section: 0.12, phrase: 0.05, half: -0.08 };
-    const lengthOf = (land, n, sung) => {
+    const lengthOf = (land, n, sung, landing) => {
       // (under half a minute of build is short, whatever it is made of)
       if (!A.leave) {
         let v = -0.5 * Math.max(0, 1 - (n * barA) / 32);
         for (let k = n; k > 8; k -= 8) {
-          const s = sung !== undefined && sung < 0.15 ? undefined : sungA(land - k * barA, land - (k - 8) * barA);
+          let s = sung !== undefined && sung < 0.15 ? undefined : sungA(land - k * barA, land - (k - 8) * barA);
+          const other = sungB(landing - k * barB, landing - (k - 8) * barB);
+          if (other !== undefined && (other >= 0.4 || s !== undefined || (sung !== undefined && sung < 0.15))) s = Math.max(s === undefined ? 0 : s, other);
           // (where this song's singer rests, the other's takes over if it has one there: see the build's blocks)
           v += s === undefined ? 0.04 : s >= 0.4 ? 0.055 : -0.06;
         }
         // (bars before its singer comes in are no start: they are waited through like any others, and a bit worse)
-        if (sung !== undefined && sung >= 0.15)
+        const heardB = sungB(landing - n * barB, landing) !== undefined;
+        if (sung !== undefined && (sung >= 0.15 || heardB))
           for (let k = n; k > 8; k -= 8) {
             const s = sungA(land - k * barA, land - (k - 8) * barA);
-            if (s === undefined || s >= 0.35) break;
+            const other = sungB(landing - k * barB, landing - (k - 8) * barB);
+            if (s === undefined || s >= 0.35 || (heardB && (other === undefined || other >= 0.35))) break;
             v -= (A.hurry ? 0.25 : 0.05) + 0.06;
           }
         return v;
@@ -2714,13 +2731,13 @@ registerProcessor("dj-limiter", Limiter);
             (lb.kind === "drop" ? 0.012 * Math.min(18, lb.lift) : 0) +
             0.04 * lb.under +
             0.03 * Math.min(0, lb.hole + 6) +
-            (sung === undefined ? 0 : sung >= 0.5 ? 0.2 : sung >= 0.25 ? 0.05 : -0.1) +
+            singerIn(sung, sungB(lb.t - n * barB, lb.t)) +
             // (longer is better, where the singer is there for it: a mashup is heard for as long as its build lasts.
             // Each eight bars it starts earlier than the last eight counts for it where this song's singer sings in
             // them, and against it where it rests: a long build whose first half has no singer is that long of one
             // band on its own. Where this song has no singer at all there, it is the other song's singer that is
             // heard, over this song's band, and that one is listened for elsewhere)
-            lengthOf(la.t, n, sung) -
+            lengthOf(la.t, n, sung, lb.t) -
             // (the sooner the better: a mashup you asked for is waited for from the moment you asked, so there
             // every bar of waiting for the build to start counts for a lot, and a drop a minute away loses to a
             // phrase line now; one the DJ plays of its own accord can wait for the better line. What is counted is when

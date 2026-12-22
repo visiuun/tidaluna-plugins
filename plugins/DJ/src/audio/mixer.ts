@@ -32,6 +32,8 @@ export type MashSide = {
   /** The playing song: the name its voice is kept under as far as it has been taken out, and how far ahead the mashup may land (seconds) */
   stems?: string;
   horizon?: number;
+  /** The other song: how much of it is voice, second by second, as far as it has been listened to: [second, share] (see meet.ts) */
+  heard?: [number, number][];
   /** ...and whether it was asked for (and is being waited for): then the sooner its build starts the better, by a lot */
   hurry?: boolean;
   /** ...and the longest build there is time to make (bars; none: as long as it goes) */
@@ -47,7 +49,7 @@ export type MashSide = {
 export type MashFit = {
   ok: boolean;
   /** Why not: the tempos are too far apart, there's no room left in the track, or (said by the session, see mashVerdict) the notes or the drums don't go together */
-  why?: "tempo" | "tuning" | "room" | "ending" | "notes" | "drums";
+  why?: "tempo" | "tuning" | "room" | "ending" | "notes" | "drums" | "voice";
   /** How well one track's bass fits the other's notes, bar by bar (-1 to 1), and for each of the two parts */
   fit: number;
   halves: [number, number];
