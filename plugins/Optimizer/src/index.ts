@@ -39,6 +39,7 @@ import { screenRate } from "./guard.native";
 import { seenChanged, startGuard } from "./memory";
 import { startRecovery } from "./recover";
 import { installTimers, removeTimers, setSlowing } from "./scripts";
+import { makeSight } from "./sight";
 import { settings, status, statusChanged } from "./state";
 import { trace, unloads } from "./index.safe";
 import { startWatching, stopWatching, visibilityAfter } from "./watch.native";
@@ -238,17 +239,25 @@ const apply = (hide: boolean) => {
 };
 
 let alive = true;
-let settleTimer: (() => void) | undefined;
+// (when it is held and when it is let go: see sight.ts. A window you are using is never held)
+const sight = makeSight({
+  settleMs: SETTLE_MS,
+  inFront: () => document.hasFocus(),
+  apply: (hide) => alive && apply(hide),
+  later: (fn, ms) => safeTimeout(unloads, fn, ms),
+  note: (msg) => trace.log(msg),
+});
 const seen = (visible: boolean) => {
   status.visible = visible;
-  settleTimer?.();
-  if (visible) apply(false);
-  else settleTimer = safeTimeout(unloads, () => alive && apply(true), SETTLE_MS);
+  sight.said(visible);
   statusChanged();
 };
+const onFocus = () => sight.focused();
+window.addEventListener("focus", onFocus);
 unloads.add(() => {
   alive = false;
-  settleTimer?.();
+  window.removeEventListener("focus", onFocus);
+  sight.stop();
   apply(false);
   stopWatching().catch(() => {});
 });
@@ -260,30 +269,43 @@ unloads.add(startRecovery(said));
 installTimers();
 unloads.add(removeTimers);
 
+// A watch that fails must never leave the page held: it is let go at once, and the watch is started again after a
+// while, for as long as the plugin is on (it used to end for good at the first failure, with the page as it was).
 (async () => {
-  try {
-    const first = await startWatching();
-    status.covered = first.covered;
-    seen(first.visible);
-    trace.log(`Watching TIDAL's window (${first.covered ? "minimised or covered" : "minimised only: being covered can't be told here"})`);
-    let known = first.visible;
-    while (alive) {
-      const now = await visibilityAfter(known);
+  let told = false;
+  let fails = 0;
+  while (alive) {
+    try {
+      const first = await startWatching();
       if (!alive) break;
-      if (now === null) {
-        // (the watch was lost, by a reload of the native side for one: started again after a moment)
-        await new Promise((r) => setTimeout(r, 3000));
+      status.covered = first.covered;
+      status.problem = "";
+      seen(first.visible);
+      if (!told) trace.log(`Watching TIDAL's window (${first.covered ? "minimised or covered" : "minimised only: being covered can't be told here"})`);
+      told = true;
+      let known = first.visible;
+      while (alive) {
+        const now = await visibilityAfter(known);
         if (!alive) break;
-        known = (await startWatching()).visible;
-        seen(known);
-      } else if (now !== known) {
-        known = now;
-        seen(known);
+        fails = 0;
+        if (now === null) {
+          // (the watch was lost, by a reload of the native side for one: started again after a moment)
+          seen(true);
+          await new Promise((r) => setTimeout(r, 3000));
+          break;
+        }
+        if (now !== known) {
+          known = now;
+          seen(known);
+        }
       }
+    } catch (err) {
+      if (!alive) break;
+      seen(true);
+      status.problem = String((err as Error)?.message ?? err);
+      statusChanged();
+      if (fails++ === 0) trace.err.withContext("watching the window")(err);
+      await new Promise((r) => setTimeout(r, Math.min(60000, 5000 * fails)));
     }
-  } catch (err) {
-    status.problem = String((err as Error)?.message ?? err);
-    statusChanged();
-    trace.err.withContext("watching the window")(err);
   }
 })();
