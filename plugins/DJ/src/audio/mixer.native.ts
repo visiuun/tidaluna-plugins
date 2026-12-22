@@ -5,6 +5,7 @@ import { createDecipheriv } from "crypto";
 import os from "os";
 import path from "path";
 import { blobRoute } from "./stems.native";
+import { fetchFile } from "./download";
 import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "fs/promises";
 import { createHash as hashOf } from "crypto";
 import { Agent as HttpsAgent } from "https";
@@ -128,6 +129,8 @@ export const clearSongCache = async () => {
 /** The track's bytes as TIDAL's servers send them */
 const download = async (src: TrackSource) => {
   if (!src.urls.length || !src.urls.every(isTidalAudio)) throw new Error("Not a TIDAL audio address");
+  // One file: asked for in parts, which is much the quicker where TIDAL's server has yet to get the song itself (see download.ts)
+  if (src.urls.length === 1) return fetchFile(src.urls[0]);
   const parts: Uint8Array[] = [];
   // DASH streams come as many small segments: a few at a time
   for (let i = 0; i < src.urls.length; i += 6) {

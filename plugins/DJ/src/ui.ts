@@ -640,7 +640,9 @@ export const mountUi = (unloads: Set<LunaUnload>, openStage: () => void) => {
     raf = 0;
     if (disposed) return;
     const lvl = getStatus().talking ? voiceLevel() : 0;
-    for (const o of document.querySelectorAll<HTMLElement>(`.${ROOT}-orb`)) o.style.setProperty("--lvl", lvl.toFixed(3));
+    // (under the full screen only the panel's orb can be seen: the others are left alone, each move of one is a redraw)
+    const seen = document.body.classList.contains(`${ROOT}-stage-on`) ? `.${ROOT}-panel .${ROOT}-orb` : `.${ROOT}-orb`;
+    for (const o of document.querySelectorAll<HTMLElement>(seen)) o.style.setProperty("--lvl", lvl.toFixed(3));
     if (getStatus().talking) raf = requestAnimationFrame(pulse);
   };
 

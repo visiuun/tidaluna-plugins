@@ -813,7 +813,8 @@ class Session {
 
   /** Picks up the song TIDAL is playing, at the position it's at. TIDAL's own sound stays on until the mixer has it */
   private async takeOver(id: string) {
-    if (!this.follow) setStatus({ busy: "Picking up this song" });
+    // (with the song itself: the full screen shows its cover while it waits, see digging in stage.ts)
+    if (!this.follow) setStatus({ busy: "Picking up this song", busyTrack: id });
     try {
       await ensureTracks([id]);
       const track = trackInfo(id);

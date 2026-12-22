@@ -117,6 +117,10 @@ const SPLIT_MIN = 7;
 // What stays in sight of TIDAL's page while the full screen shows through to it (see THROUGH)
 const LYRICS = '[data-test="now-playing-lyrics"]';
 const BACKDROPS = ".now-playing-background-container, .global-background-container";
+/** Marks what lies on the page beside TIDAL's own while the full screen is see-through (see showThrough) */
+const UNDER = "data-visiuun-dj-under";
+/** On the lyrics' panel while the full screen is see-through; "lyr" while the line being sung is shown */
+const SHOWN = "data-visiuun-dj-shown";
 const KEPT = `.now-playing-background-container, .now-playing-background-container *, .global-background-container, .global-background-container *, .visiuun-dj-stage-under, .visiuun-dj-stage-under *, ${LYRICS}, ${LYRICS} *`;
 
 const css = `
@@ -134,27 +138,48 @@ const css = `
      The backdrop is behind all of it. Of the lyrics there is one line, the one being sung, under the song's name: the
      panel they are in is made a line or two tall and put there (where and how big: see sizeUnder), its other lines
      unseen, the line in the middle. It is still that panel, and still its line, moving as it is sung. */
-  body.${R}-through #wimp, body.${R}-through #wimp *:not(${KEPT}) { visibility: hidden !important; }
-  /* (...and what lies on the page beside it: the DJ's own caption by the player bar, other plugins' floating things. Not the DJ's panel, which opens over the full screen) */
-  body.${R}-through > :not(#wimp, .${R}, .visiuun-dj-panel, script, style, link), body.${R}-through > :not(#wimp, .${R}, .visiuun-dj-panel, script, style, link) * { visibility: hidden !important; }
+  /* TIDAL's page is out of sight for as long as the full screen is open, not only while it is see-through. It used to
+     be the class for "see-through" that hid it, and a class put on or taken off the body for a rule about everything
+     under it has the browser work out the style of every element of the page again: 6046 of them, 89 ms in one go,
+     measured in TIDAL on 2026-12-22, whenever a song's lyrics came or went. Opening and closing still cost that,
+     once; turning see-through now only touches the few things that show. */
+  body.${R}-on #wimp, body.${R}-on #wimp *:not(${KEPT}) { visibility: hidden !important; }
+  /* (...and what lies on the page beside it while it is see-through: the DJ's own caption by the player bar, other
+     plugins' floating things. Not the DJ's panel, which opens over the full screen. Each is marked by showThrough) */
+  [${UNDER}], [${UNDER}] * { visibility: hidden !important; }
   body.${R}-through.${R}-bg #wimp .now-playing-background-container, body.${R}-through.${R}-bg #wimp .global-background-container { visibility: visible !important; }
-  body.${R}-through #wimp ${LYRICS} { visibility: visible !important; opacity: 0 !important; pointer-events: none !important; transition: opacity .45s ease, transform .35s ease !important; transform-origin: 0 0 !important; }
-  body.${R}-through.${R}-lyr #wimp ${LYRICS} { opacity: 1 !important; }
+  body.${R}-on #wimp ${LYRICS} { opacity: 0 !important; pointer-events: none !important; transition: opacity .45s ease, transform .35s ease !important; transform-origin: 0 0 !important; }
+  /* (the panel is marked itself when it is to show, by showThrough: a rule that went by the body's class would be
+     looked up again on everything of TIDAL's that has a data-test name, some 900 things) */
+  body.${R}-on #wimp ${LYRICS}[${SHOWN}] { visibility: visible !important; }
+  body.${R}-on #wimp ${LYRICS}[${SHOWN}="lyr"] { opacity: 1 !important; }
+  /* (How the lyrics are set out goes by whether the full screen is open, not by whether it is see-through, for the
+     reason above: rules for a button, for anything named with data-test, or for a class with "_footer_" in it are
+     looked up again on every element that could be one, which is nearly all of TIDAL's page. They do no harm while
+     the lyrics are out of sight.) */
   /* (what the panel is in cuts off whatever leaves its place) */
-  body.${R}-through #wimp [data-test="new-now-playing"] :is([class*="_panelWrapper_"], [class*="_contentInner_"]) { overflow: visible !important; }
-  body.${R}-through #wimp ${LYRICS} :is(.rl-wbw-line, [data-test="lyrics-line"]) { text-align: center !important; transform-origin: 50% 50% !important; padding-left: 20px !important; padding-right: 20px !important; }
-  body.${R}-through #wimp ${LYRICS} .rl-wbw-line { transition: opacity .35s ease, scale .7s, filter .4s !important; }
-  body.${R}-through #wimp ${LYRICS} .rl-wbw-line:not(.rl-wbw-line-active) { opacity: 0 !important; }
+  body.${R}-on #wimp [data-test="new-now-playing"] :is([class*="_panelWrapper_"], [class*="_contentInner_"]) { overflow: visible !important; }
+  body.${R}-on #wimp ${LYRICS} :is(.rl-wbw-line, [data-test="lyrics-line"]) { text-align: center !important; transform-origin: 50% 50% !important; padding-left: 20px !important; padding-right: 20px !important; }
+  body.${R}-on #wimp ${LYRICS} .rl-wbw-line { transition: opacity .35s ease, scale .7s, filter .4s !important; }
+  body.${R}-on #wimp ${LYRICS} .rl-wbw-line:not(.rl-wbw-line-active) { opacity: 0 !important; }
   /* (TIDAL's own lines, where no plugin draws them: the one being sung is the one it marks; its dots before the first line stay) */
-  body.${R}-through #wimp ${LYRICS} [data-test="lyrics-line"] { transition: opacity .35s ease !important; }
-  body.${R}-through #wimp ${LYRICS} [data-test="lyrics-line"]:not([data-current]) { opacity: 0 !important; }
-  body.${R}-through #wimp ${LYRICS} [data-test="lyrics-intro"]:not([class*="_active_"]) { opacity: 0 !important; }
-  body.${R}-through #wimp ${LYRICS} [class*="_footer_"] { display: none !important; }
-  body.${R}-through #wimp ${LYRICS} :is(.rl-wbw-bg-container, .rl-wbw-translation) { text-align: center !important; transform-origin: 50% 50% !important; }
+  body.${R}-on #wimp ${LYRICS} [data-test="lyrics-line"] { transition: opacity .35s ease !important; }
+  body.${R}-on #wimp ${LYRICS} [data-test="lyrics-line"]:not([data-current]) { opacity: 0 !important; }
+  body.${R}-on #wimp ${LYRICS} [data-test="lyrics-intro"]:not([class*="_active_"]) { opacity: 0 !important; }
+  body.${R}-on #wimp ${LYRICS} [class*="_footer_"] { display: none !important; }
+  body.${R}-on #wimp ${LYRICS} :is(.rl-wbw-bg-container, .rl-wbw-translation) { text-align: center !important; transform-origin: 50% 50% !important; }
   /* (Radiant Lyrics' three dots for a stretch nobody sings in: in the middle too. They are in a row of their own
      between two lines, as wide as a line, and it is that row which has them at one end) */
-  body.${R}-through #wimp ${LYRICS} .rl-kf-break { justify-content: center !important; }
-  body.${R}-through #wimp ${LYRICS} button { display: none !important; }
+  body.${R}-on #wimp ${LYRICS} .rl-kf-break { justify-content: center !important; }
+  body.${R}-on #wimp ${LYRICS} button { display: none !important; }
+  /* STILL. TIDAL's page goes on under the full screen as if it were looked at: its spinners turn, its dots pulse, the
+     DJ's own button in the player bar turns its colours. Nothing of that can be seen, and an animation that runs has
+     the browser put the whole window together again for every frame the screen shows (180 a second on a fast one,
+     where the full screen itself asks for 60: measured in TIDAL on 2026-12-22, 151 a second). So while the full
+     screen is open, what is under it and doesn't show through stands still, and carries on where it was afterwards.
+     (Not the lyrics or a plugin's backdrop, which do show; nor what moves by script, like TIDAL's progress bar,
+     which costs nothing of the kind.) */
+  body.${R}-on #wimp *:not(${KEPT}), body.${R}-on #wimp *:not(${KEPT})::before, body.${R}-on #wimp *:not(${KEPT})::after { animation-play-state: paused !important; }
   .${R} { transition: background-color .6s ease; }
   .${R} .bg { transition: opacity .6s ease; }
   .${R}.through { background: transparent; }
@@ -648,6 +673,28 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   idle.append(el("h2", undefined, "DJ"), el("p", undefined, "Music picked for you and mixed track into track. Everything the DJ does shows here as it happens."), idleActions);
 
   frame.append(top, main, said, tlRow, next);
+
+  // ------------------ SIZES ------------------
+  // What the layout and the waveform go by, kept as the browser reports it and not asked for every frame. Asking
+  // (clientHeight and the like) has the browser lay the whole page out there and then if anything in it changed
+  // since, TIDAL's own page under the full screen included: that was done twice a frame, and took a tenth of a second
+  // each time while TIDAL put up a new song (measured in TIDAL, 2026-12-22). 0: not known yet, and asked for once.
+  const size = { rootH: 0, mainW: 0, tlW: 0, tlH: 0, saidH: 0 };
+  const sizes = new ResizeObserver((entries) => {
+    for (const e of entries) {
+      const r = e.contentRect;
+      if (e.target === root) size.rootH = Math.round(r.height);
+      else if (e.target === main) size.mainW = Math.round(r.width);
+      else if (e.target === timeline) {
+        size.tlW = Math.round(r.width);
+        size.tlH = Math.round(r.height);
+      }
+      // (how tall the DJ's words are, all of them: the layout has just been done, so asking costs nothing here)
+      else if (e.target === said) size.saidH = said.scrollHeight;
+    }
+  });
+  for (const e of [root, main, timeline, said]) sizes.observe(e);
+  unloads.add(() => sizes.disconnect());
   const shade = el("div", "shade");
   // (what the background is in when it is under TIDAL's lyrics, not in the full screen: see placeBg)
   const underWrap = el("div", `${R}-under`);
@@ -792,11 +839,23 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
       underWrap.remove();
     }
   };
+  let shownOn: Element | null = null;
   const showThrough = (through: boolean) => {
     placeBg(through && !guestBg ? (document.querySelector(LYRICS)?.closest('[data-test="new-now-playing"]') ?? null) : null);
     document.body.classList.toggle(`${R}-through`, through);
+    // (what lies beside TIDAL's page: a handful of things, each marked by itself. A rule for "everything else in the
+    // body" would be one about everything, see the note at the style)
+    for (const e of document.body.children) {
+      if (e === root || e.id === "wimp" || e.classList.contains("visiuun-dj-panel") || /^(SCRIPT|STYLE|LINK)$/.test(e.tagName)) continue;
+      if (e.hasAttribute(UNDER) !== through) e.toggleAttribute(UNDER, through);
+    }
     document.body.classList.toggle(`${R}-bg`, through && guestBg);
-    document.body.classList.toggle(`${R}-lyr`, through && lyrShown);
+    // (the lyrics' panel likewise. Looked for each time: TIDAL makes a new one now and then)
+    const panel = through ? document.querySelector(LYRICS) : null;
+    if (shownOn && shownOn !== panel) shownOn.removeAttribute(SHOWN);
+    shownOn = panel;
+    const how = lyrShown ? "lyr" : "";
+    if (panel && panel.getAttribute(SHOWN) !== how) panel.setAttribute(SHOWN, how);
     root.classList.toggle("through", through);
     root.classList.toggle("guest-bg", through && guestBg);
     root.classList.toggle("lyr", through && lyrShown);
@@ -1029,10 +1088,10 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   let tlH = 120;
   let sNow = 0;
   const layout = (sc: Scene, dt: number) => {
-    const H = root.clientHeight;
-    const W = mainBox.width || main.clientWidth;
+    const H = (size.rootH ||= root.clientHeight);
+    const W = mainBox.width || (size.mainW ||= main.clientWidth);
     // (the row under the cover: what the DJ says, or the line being sung)
-    const capWant = said.classList.contains("on") ? Math.min(78, said.scrollHeight + 8) : lyrShown ? LINE_ROOM : 0;
+    const capWant = said.classList.contains("on") ? Math.min(78, (size.saidH ||= said.scrollHeight) + 8) : lyrShown ? LINE_ROOM : 0;
     const showing = sc.phase === "decks" || sc.phase === "join" || sc.phase === "merged" || (!!sc.tr && sc.phase === "one");
     const tlWant = showing ? Math.min(270, Math.max(190, H * 0.27)) : Math.min(140, Math.max(96, H * 0.13));
     const k = ease(dt, 5);
@@ -1657,10 +1716,17 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   };
 
   // ------------------ THE BREAKDOWN ------------------
+  // A waveform is a thousand bars, each in two strengths and two halves, drawn afresh every frame. Each bar drawn on
+  // its own, with a colour of its own, was a third of everything the page did while the full screen was up (measured
+  // in TIDAL, 2026-12-22). So the bars of a lane are sorted by how strongly they are lit, in steps too fine to see,
+  // and all of one strength are drawn in one go: x, top and height of each, the faint peaks first, then the middles.
+  const BAR_LEVELS = 64;
+  const HALVES: Half[] = ["top", "low"];
+  const barsOf: number[][] = Array.from({ length: 2 * (BAR_LEVELS + 1) }, () => []);
   const draw = (sc: Scene, st: Stage | undefined, t: number) => {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const W = timeline.clientWidth;
-    const H = timeline.clientHeight;
+    const W = (size.tlW ||= timeline.clientWidth);
+    const H = (size.tlH ||= timeline.clientHeight);
     if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
       canvas.width = Math.round(W * dpr);
       canvas.height = Math.round(H * dpr);
@@ -1732,6 +1798,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
       const mid = y + laneH / 2;
       const half = laneH / 2 - 1;
       const wave = waveOf(d.id);
+      for (const b of barsOf) b.length = 0;
       for (let x = 0; x < W; x += col) {
         const tm = tOf(x);
         const p = posAt(map, tm);
@@ -1753,16 +1820,28 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
         }
         // (dimmed behind "Now"; while the waveform is dragged, behind where letting go would take it)
         const past = tm < t - shift / pps ? 0.35 : 1;
-        for (const h of ["top", "low"] as Half[]) {
+        for (const h of HALVES) {
           const on = pair ? heardOf(tr!, side, h, tm, arr) : 1;
-          const a = past * (0.12 + 0.78 * on);
           const s = 0.3 + 0.7 * on;
           const dir = h === "top" ? -1 : 1;
-          g.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${(a * 0.45).toFixed(3)})`;
-          g.fillRect(x, dir < 0 ? mid - pk * half * s : mid, col - 0.6, pk * half * s);
-          g.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${a.toFixed(3)})`;
-          g.fillRect(x, dir < 0 ? mid - rm * half * s : mid, col - 0.6, rm * half * s);
+          // (a bar is put with the others of its strength: see BAR_LEVELS)
+          const level = Math.round(past * (0.12 + 0.78 * on) * BAR_LEVELS);
+          const hp = pk * half * s;
+          const hr = rm * half * s;
+          if (hp > 0) barsOf[level].push(x, dir < 0 ? mid - hp : mid, hp);
+          if (hr > 0) barsOf[BAR_LEVELS + 1 + level].push(x, dir < 0 ? mid - hr : mid, hr);
         }
+      }
+      // (the peaks first, the fuller middle of each bar over them)
+      for (let k = 0; k < barsOf.length; k++) {
+        const b = barsOf[k];
+        if (!b.length) continue;
+        const strong = k > BAR_LEVELS;
+        const a = ((strong ? k - BAR_LEVELS - 1 : k) / BAR_LEVELS) * (strong ? 1 : 0.45);
+        g.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${a.toFixed(3)})`;
+        g.beginPath();
+        for (let i = 0; i < b.length; i += 3) g.rect(b[i], b[i + 1], col - 0.6, b[i + 2]);
+        g.fill();
       }
       // what the halves are, at the start of the lane
       if (pair) {
@@ -2438,7 +2517,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     const busy = status.mode !== "follow" ? status.busy : undefined;
     const calm = sc.phase === "" || (sc.phase === "one" && !sc.tr);
     const pool = (st?.upcoming ?? []).map((u) => u.track.id);
-    digging(status.phase === "starting" ? { text: busy ?? "Getting ready", pool } : busy && calm && (lookingForMusic(busy) || status.busyTrack) ? { text: busy, hold: status.busyTrack, pool } : undefined);
+    digging(status.phase === "starting" ? { text: busy ?? "Getting ready", hold: status.busyTrack, pool } : busy && calm && (lookingForMusic(busy) || status.busyTrack) ? { text: busy, hold: status.busyTrack, pool } : undefined);
     renderTitles(sc, t);
     draw(sc, st, t);
     updateControls();
@@ -2523,6 +2602,8 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
       clearInterval(captionTimer);
       said.replaceChildren();
       said.scrollTop = 0;
+      // (how tall the new words are is asked for once, by the layout: see SIZES)
+      size.saidH = 0;
       caption = undefined;
       if (text) {
         const parts = text.split(/\s+/).filter(Boolean);
@@ -2631,6 +2712,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     // (TIDAL's page made light while it is under the full screen: see lighten.ts)
     lightenPage();
     root.classList.add("open");
+    document.body.classList.add(`${R}-on`);
     lookedAt = 0;
     stir();
     showThumbs(performance.now(), true);
@@ -2652,6 +2734,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     if (!open) return;
     open = false;
     root.classList.remove("open", "resting");
+    document.body.classList.remove(`${R}-on`);
     clearTimeout(restTimer);
     closeStopMenu();
     if (src.panel.isOpen()) src.panel.close();
