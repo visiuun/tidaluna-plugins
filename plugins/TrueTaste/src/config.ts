@@ -1,4 +1,5 @@
 import { ReactiveStore } from "@luna/core";
+import type { MoodSetting } from "./mood";
 
 export type PluginSettings = {
   enabled: boolean;
@@ -9,6 +10,10 @@ export type PluginSettings = {
   excludeAI: boolean;
   notify: boolean;
   bestQuality: boolean; // put each pick in the playlist in its best quality version (RealMAX's lookup when it's enabled)
+  mood: MoodSetting; // the mood the playlist leans to (mood.ts)
+  neverGenres: string; // genres that are never picked, separated by commas ("country, metal")
+  era: "any" | "10" | "5" | "2" | "1"; // only music released in the last so many years
+  keepLoved: boolean; // the picks you loved are kept in a playlist of their own
 };
 
 export const settings = await ReactiveStore.getPluginStorage<PluginSettings>("TrueTaste", {
@@ -20,4 +25,8 @@ export const settings = await ReactiveStore.getPluginStorage<PluginSettings>("Tr
   excludeAI: true,
   notify: true,
   bestQuality: true,
+  mood: "auto",
+  neverGenres: "",
+  era: "any",
+  keepLoved: false,
 });

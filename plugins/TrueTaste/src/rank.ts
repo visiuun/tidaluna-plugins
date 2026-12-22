@@ -1,9 +1,12 @@
 // Ranking: taste clusters, a learned scoring model, calibrated + diverse selection, and flow ordering.
 import { markDirty, state, tracks } from "./db";
+import { moodFit, moodOf, moodProfile, type Mood, type MoodProfile, type MoodTarget } from "./mood";
+import { engagement, listenWeights, reactions } from "./reactions";
 import { dot, normalize } from "./tagspace";
+import { likeModel, likeModelsAt, likeOf, type LikeModel } from "./taste";
 import { feelVector } from "./vectors";
 import { titleKey, type Profile } from "./profile";
-import type { Track } from "./types";
+import type { Recommendation, Track } from "./types";
 
 // ------------------ FEATURES ------------------
 export const FEATURES = [
@@ -22,14 +25,35 @@ export const FEATURES = [
   "tidalPick", // TIDAL's own discovery/new release mixes picked it too
   "noVec", // no description available (lets the model learn how much to trust those)
   "feel", // mood, tempo and mode close to what you love (beyond genre)
+  // Since 2.0 (a pick made before has them measured afterwards, as they stood when it was made: see measureOldPicks)
+  "like", // how its genres go with you in everything you play: -1 the ones you turn down, 1 the ones you stay with (taste.ts)
+  "depth", // how far from the charts it is (1 - popularity)
+  "newness", // how recently it came out, falling off over years
+  "explFit", // explicit or not, the way what you stay with is
+  "mood", // its mood close to the mood of what you've been playing these days (mood.ts)
+  // ...and where it was found (TIDAL's similar tracks are the rest): which of these work for you is learned
+  "radio",
+  "simArtist",
+  "daily",
+  "follow", // found from a pick you loved
 ] as const;
 /** The features measured in the taste space: on picks made before it was built on TIDAL's genres, they're unknown */
 const SEMANTIC = [1, 2, 3, 13, 14];
 /** Where the taste space comes from. Version 2: TIDAL's genres (before: Last.fm tags) */
 export const SPACE = 2;
+/** How many features there were before 2.0, and how many of the newer ones can be measured afterwards from a track's details */
+const BEFORE_2 = 15;
+const MEASURABLE = 20;
 
-// Hand-tuned starting point; training moves away from it as your reactions to the picks come in
-export const PRIOR = [-4.2, 2.3, 0.9, -2.5, 2.2, 0.8, 0.6, 0.4, -1.8, 0.7, 0.25, 0.35, 0.35, -0.3, 1.4];
+// The starting point; training moves away from it as your reactions to the picks come in. (2.0: closeness in the taste
+// space and "feel" count for less than they were given at first, and what TIDAL's own discovery picked for more:
+// tried on two months of real reactions, that is how it was.)
+export const PRIOR = [-4.2, 1.6, 0.9, -2.5, 2.2, 0.8, 0.6, 0.4, -1.8, 0.7, 0.25, 0.35, 0.6, -0.3, 0.8, 1.2, 0.3, 0.3, 0.3, 0.4, -0.2, 0, 0, 0.4];
+
+/** Whether a pick's record has a feature measured (an older record is shorter; see also SEMANTIC) */
+const has = (rec: { x: number[]; old?: 1 | boolean }, i: number) => i < rec.x.length && !(rec.old && SEMANTIC.includes(i));
+/** A record the ranker can learn from: from this version, or from before 2.0 (as long as that, or with the newer features measured since) */
+const usable = (x: number[]) => x.length === PRIOR.length || x.length === BEFORE_2 || x.length === MEASURABLE;
 
 const sigmoid = (z: number) => 1 / (1 + Math.exp(-z));
 export const weights = () => (state.weights?.length === PRIOR.length ? state.weights : (state.weights = [...PRIOR]));
@@ -42,6 +66,8 @@ const logit = (x: number[], explore: number) => {
   const e = explore - 0.4;
   return z + 1.6 * e * x[7] - 1.2 * e * x[6];
 };
+/** What the mood the playlist is steered to adds for a track (in the ranker's own scale): up to about ±1 */
+const steerTerm = (mood: Mood | null | undefined, steer: MoodTarget | null | undefined) => (steer && mood ? 2.2 * steer.pull * (moodFit(mood, steer) - 0.5) : 0);
 
 /**
  * Picks recorded by older versions: their features had a Last.fm column (dropped), and their taste-space features
@@ -50,7 +76,7 @@ const logit = (x: number[], explore: number) => {
 export const migrateRecommendations = () => {
   let changed = false;
   for (const rec of Object.values(state.recommended)) {
-    if (rec.x.length === PRIOR.length + 1) {
+    if (rec.x.length === BEFORE_2 + 1) {
       rec.x.splice(13, 1);
       changed = true;
     }
@@ -72,30 +98,21 @@ const L2 = 0.02;
 const seen = new Map<string, number>();
 export const learnFromOutcome = (id: string, y: number, weight = 1) => {
   const rec = state.recommended[id];
-  if (!rec || rec.x.length !== PRIOR.length) return;
+  if (!rec || !usable(rec.x)) return;
   const n = seen.get(id) ?? 0;
   if (n >= 3) return;
   seen.set(id, n + 1);
   const w = weights();
   const p = sigmoid(rec.x.reduce((s, xi, i) => s + w[i] * xi, 0));
   for (let i = 0; i < w.length; i++) {
-    if (rec.old && SEMANTIC.includes(i)) continue;
+    if (!has(rec, i)) continue;
     w[i] -= LR * weight * ((p - y) * rec.x[i] + L2 * (w[i] - PRIOR[i]));
   }
   rec.learned = 1;
   markDirty("state");
 };
 
-/** Same scale as profile.ts's engagement: how one listen went, -1 (gone at once) to 1 (heard to the end) */
-const listenScore = (ms: number, ratio: number) => {
-  if (ratio >= 0.85) return 1;
-  const s = ms / 1000;
-  if (s < 8) return -1;
-  if (s < 30) return -1 + ((s - 8) / 22) * 0.7;
-  return 0.1 + 0.9 * Math.min(1, Math.max(0, (ratio - 0.15) / 0.7));
-};
-
-type Row = { x: number[]; y: number; c: number; old: boolean };
+export type Row = { id: string; at: number; x: number[]; y: number; c: number; old: boolean };
 /** Every pick you've reacted to, with how it went (0-1) and how sure that is */
 export const trainingRows = (now = Date.now()): Row[] => {
   // A pick can be played as another release of the same recording (its best version, or RealMAX's)
@@ -114,16 +131,18 @@ export const trainingRows = (now = Date.now()): Row[] => {
     evidence.set(pick, list);
   };
   const listens = new Map<string, number>();
-  for (const e of state.events) {
+  // (a skip while flicking through a list says less: see reactions.ts)
+  const sure = listenWeights();
+  state.events.forEach((e, i) => {
     const pick = pickOf(e.id);
-    if (!pick || e.t < state.recommended[pick].at) continue;
+    if (!pick || e.t < state.recommended[pick].at) return;
     // (the first three plays say how it went; after that it's simply a favourite, already counted)
     const n = listens.get(pick) ?? 0;
-    if (n >= 3) continue;
+    if (n >= 3) return;
     listens.set(pick, n + 1);
-    const v = listenScore(e.ms, e.ratio);
-    note(e.id, (v + 1) / 2, v <= -0.9 ? 1.5 : 1);
-  }
+    const v = engagement(e.ms, e.ratio);
+    note(e.id, (v + 1) / 2, (v <= -0.9 ? 1.5 : 1) * sure[i]);
+  });
   for (const [id, f] of Object.entries(state.feedback ?? {})) {
     const pick = pickOf(id);
     if (pick && f.at >= state.recommended[pick].at) note(id, f.v > 0 ? 1 : 0, 3);
@@ -132,22 +151,28 @@ export const trainingRows = (now = Date.now()): Row[] => {
     const pick = pickOf(id);
     if (pick && at > state.recommended[pick].at && (state.unlikes[id] ?? 0) < at) note(id, 1, 2.5);
   }
+  // A pick you put in one of your playlists: kept
+  for (const [id, at] of Object.entries(state.playlistAdds ?? {})) {
+    const pick = pickOf(id);
+    if (pick && at > state.recommended[pick].at) note(id, 1, 2.5);
+  }
   const rows: Row[] = [];
   for (const [pick, list] of evidence) {
     const rec = state.recommended[pick];
-    if (rec.x.length !== PRIOR.length) continue;
+    if (!usable(rec.x)) continue;
     const c = list.reduce((s, e) => s + e.c, 0);
+    if (c <= 0) continue;
     const y = list.reduce((s, e) => s + e.y * e.c, 0) / c;
     // Recent reactions say more about your taste now than old ones
     const age = Math.max(0, now - rec.at) / 864e5;
-    rows.push({ x: rec.x, y, c: Math.min(5, c) * Math.pow(0.5, age / 120), old: !!rec.old });
+    rows.push({ id: pick, at: rec.at, x: rec.x, y, c: Math.min(5, c) * Math.pow(0.5, age / 120), old: !!rec.old });
   }
   return rows;
 };
 
 /** How well a set of weights puts the picks that went well above the ones that didn't (0.5: no better than chance) */
-const auc = (rows: Row[], w: number[], fill: number[]) => {
-  const score = (r: Row) => r.x.reduce((s, xi, i) => s + w[i] * (r.old && SEMANTIC.includes(i) ? fill[i] : xi), 0);
+export const auc = (rows: Row[], w: number[], fill: number[]) => {
+  const score = (r: Row) => w.reduce((s, wi, i) => s + wi * (has(r, i) ? r.x[i] : fill[i]), 0);
   const good = rows.filter((r) => r.y > 0.5).map(score);
   const bad = rows.filter((r) => r.y <= 0.5).map(score);
   if (!good.length || !bad.length) return NaN;
@@ -161,6 +186,34 @@ const auc = (rows: Row[], w: number[], fill: number[]) => {
  * prior). The taste-space features of picks made before it was built on TIDAL's genres are unknown: those picks
  * teach the other features, and the taste-space weights learn only from newer picks. Returns a line for the log
  */
+/** What an unknown feature counts as: the average of where it is known (0 for one never measured) */
+export const fillFor = (rows: Row[]) =>
+  PRIOR.map((_, i) => {
+    const known = rows.filter((r) => has(r, i));
+    return known.length ? known.reduce((s, r) => s + r.x[i], 0) / known.length : 0;
+  });
+
+/** The fit itself: the weights that go best with `rows`, pulled towards the starting ones */
+export const fitWeights = (rows: Row[], fill = fillFor(rows)) => {
+  const dims = PRIOR.length;
+  const C = rows.reduce((s, r) => s + r.c, 0);
+  const LAMBDA = 12; // the prior is worth about this many reactions per weight
+  const w = [...PRIOR];
+  for (let iter = 0; iter < 400; iter++) {
+    const grad = new Array<number>(dims).fill(0);
+    for (const r of rows) {
+      let z = 0;
+      for (let i = 0; i < dims; i++) z += w[i] * (has(r, i) ? r.x[i] : fill[i]);
+      const err = (sigmoid(z) - r.y) * r.c;
+      // (an unknown feature is the same number in every row that lacks it: such a row says nothing about what that
+      // feature does, but it is counted with it, or the fit would be pulling at two different things)
+      for (let i = 0; i < dims; i++) grad[i] += err * (has(r, i) ? r.x[i] : fill[i]);
+    }
+    for (let i = 0; i < dims; i++) w[i] -= (0.5 * (grad[i] + LAMBDA * (w[i] - PRIOR[i]))) / (C + LAMBDA);
+  }
+  return w;
+};
+
 export const refit = () => {
   const rows = trainingRows();
   state.trainedExamples = rows.length;
@@ -169,31 +222,42 @@ export const refit = () => {
     markDirty("state");
     return `Ranker: ${rows.length} picks reacted to so far, using the starting weights`;
   }
-  const dims = PRIOR.length;
-  // An unknown feature counts as the average of the known ones, and its weight isn't moved by that row
-  const fill = PRIOR.map((_, i) => {
-    const known = rows.filter((r) => !r.old);
-    return known.length ? known.reduce((s, r) => s + r.x[i], 0) / known.length : 0.5;
-  });
-  const C = rows.reduce((s, r) => s + r.c, 0);
-  const LAMBDA = 12; // the prior is worth about this many reactions per weight
-  const w = [...PRIOR];
-  for (let iter = 0; iter < 400; iter++) {
-    const grad = new Array<number>(dims).fill(0);
-    for (const r of rows) {
-      let z = 0;
-      for (let i = 0; i < dims; i++) z += w[i] * (r.old && SEMANTIC.includes(i) ? fill[i] : r.x[i]);
-      const err = (sigmoid(z) - r.y) * r.c;
-      for (let i = 0; i < dims; i++) if (!(r.old && SEMANTIC.includes(i))) grad[i] += err * r.x[i];
-    }
-    for (let i = 0; i < dims; i++) w[i] -= (0.5 * (grad[i] + LAMBDA * (w[i] - PRIOR[i]))) / (C + LAMBDA);
-  }
+  const fill = fillFor(rows);
+  const w = fitWeights(rows, fill);
   const before = auc(rows, PRIOR, fill);
   const after = auc(rows, w, fill);
   state.weights = w.map((x) => Math.round(x * 1e4) / 1e4);
   markDirty("state");
-  const fresh = rows.filter((r) => !r.old).length;
-  return `Ranker refit on ${rows.length} picks you reacted to (${fresh} measured on TIDAL's genres): ranks them ${(after * 100).toFixed(0)}% right (the starting weights: ${(before * 100).toFixed(0)}%)`;
+  const full = rows.filter((r) => r.x.length >= MEASURABLE).length;
+  return `Ranker refit on ${rows.length} picks you reacted to (${full} with everything measured): ranks them ${(after * 100).toFixed(0)}% right (the starting weights: ${(before * 100).toFixed(0)}%)`;
+};
+
+/** How the picks of the last `days` went: how many were made, how many you played or reacted to, how many of those went well */
+export const pickStats = (days: number, now = Date.now()) => {
+  const since = now - days * 864e5;
+  const made = new Set<string>();
+  for (const [id, rec] of Object.entries(state.recommended)) if (rec.at >= since) made.add(tracks[id]?.isrc ?? id);
+  const rows = trainingRows(now).filter((r) => r.at >= since);
+  return { made: made.size, played: rows.length, well: rows.filter((r) => r.y > 0.5).length };
+};
+
+/**
+ * What decides your picks most, strongest first: each measure's weight times how much that measure differs from one
+ * pick to the next (a big weight on something that is the same for every track decides nothing). Above 0 it speaks
+ * for a track, below against. Empty until there are reactions to go by
+ */
+export const whatCounts = (): { feature: (typeof FEATURES)[number]; effect: number }[] => {
+  const rows = trainingRows();
+  if (rows.length < 10) return [];
+  const w = weights();
+  return FEATURES.map((feature, i) => {
+    const xs = rows.filter((r) => has(r, i)).map((r) => r.x[i]);
+    if (i === 0 || xs.length < 10) return { feature, effect: 0 };
+    const mean = xs.reduce((a, b) => a + b, 0) / xs.length;
+    return { feature, effect: w[i] * Math.sqrt(xs.reduce((s, x) => s + (x - mean) ** 2, 0) / xs.length) };
+  })
+    .filter((f) => Math.abs(f.effect) >= 0.04)
+    .sort((a, b) => Math.abs(b.effect) - Math.abs(a.effect));
 };
 
 // ------------------ CLUSTERING ------------------
@@ -279,6 +343,7 @@ export type Candidate = {
   x?: number[];
   score?: number;
   cluster?: number;
+  mood?: Mood | null;
 };
 
 const percentileScaler = (values: number[]) => {
@@ -344,8 +409,68 @@ const semanticFeatures = (r: Raw, hasVec: boolean, scale: TasteContext["scale"])
 });
 const round = (v: number) => Math.round(v * 1000) / 1000;
 
-export const scoreCandidates = (cands: Candidate[], profile: Profile, seedVecs: Seed[], negVecs: { w: number; v: Float32Array }[], clusters: Cluster[], explore: number): TasteContext => {
+let moodsNow: { key: string; moods: MoodProfile } | undefined;
+/** The mood of what you play, as of now (worked out again when something new has been played, or the hour turns) */
+export const currentMoods = (now = Date.now()) => {
+  const key = `${state.events.length}|${state.events[state.events.length - 1]?.t ?? 0}|${Object.keys(state.feedback ?? {}).length}|${Object.keys(tracks).length}|${Math.floor(now / 3600e3)}`;
+  if (moodsNow?.key !== key) moodsNow = { key, moods: moodProfile(reactions(), now) };
+  return moodsNow.moods;
+};
+
+/** The newer features that a track's details are enough for (15-19), as things stood for a listener at one moment */
+const measured = (t: Track, at: number, like: LikeModel, moods: MoodProfile) => {
+  const rel = Date.parse(t.album?.releaseDate ?? "");
+  const years = Number.isFinite(rel) ? Math.max(0, at - rel) / (365.25 * 864e5) : NaN;
+  const mood = moodOf(t);
+  const yours = moods.lately ?? moods.usual;
+  return {
+    mood,
+    x: [
+      likeOf(like, t),
+      t.popularity === undefined ? 0.5 : 1 - t.popularity,
+      Number.isNaN(years) ? 0.3 : 1 / (1 + years / 2),
+      like.explicit === null ? 0.5 : t.explicit ? like.explicit : 1 - like.explicit,
+      yours ? moodFit(mood, { at: yours, se: Math.max(0.12, yours.se), sb: Math.max(0.12, yours.sb) }) : 0.5,
+    ],
+  };
+};
+
+/**
+ * Picks made before 2.0 get the newer features that can still be measured (how their genres went with you, how far
+ * from the charts, how new, explicit or not, their mood against yours), each as it stood when the pick was made:
+ * nothing you did afterwards counts, least of all how the pick itself went. Where a pick was found isn't known any
+ * more: those stay unknown. Returns how many were measured (a pick whose details aren't there yet waits for them)
+ */
+export const measureOldPicks = () => {
+  const todo = Object.entries(state.recommended).filter(([id, rec]) => rec.x.length === BEFORE_2 && tracks[id]);
+  if (!todo.length) return 0;
+  const likes = likeModelsAt(todo.map(([, rec]) => rec.at));
+  const all = reactions();
+  const moods = new Map<number, MoodProfile>();
+  for (const [id, rec] of todo) {
+    let m = moods.get(rec.at);
+    if (!m) moods.set(rec.at, (m = moodProfile(all, rec.at)));
+    rec.x.push(...measured(tracks[id], rec.at, likes.get(rec.at)!, m).x.map(round));
+  }
+  markDirty("state");
+  return todo.length;
+};
+/** Picks from before 2.0 whose details are needed to measure them (see measureOldPicks) */
+export const oldPicksToRead = () => Object.entries(state.recommended).filter(([id, rec]) => rec.x.length === BEFORE_2 && !tracks[id]).map(([id]) => id);
+
+export const scoreCandidates = (
+  cands: Candidate[],
+  profile: Profile,
+  seedVecs: Seed[],
+  negVecs: { w: number; v: Float32Array }[],
+  clusters: Cluster[],
+  explore: number,
+  /** The mood the playlist is steered to, if any (see mood.ts) */
+  steer?: MoodTarget | null,
+): TasteContext => {
   const now = Date.now();
+  const like = likeModel(now);
+  const moods = currentMoods(now);
   const seedFeels = seedVecs.map((s) => ({ id: s.id, w: s.w, f: feelVector(s.id, s.v) })).filter((s): s is { id: string; w: number; f: Float32Array } => !!s.f);
   const base = { seedVecs, negVecs, clusters, seedFeels };
   const raw = cands.map((c) => measure(c.t.id, c.vec, base));
@@ -360,6 +485,8 @@ export const scoreCandidates = (cands: Candidate[], profile: Profile, seedVecs: 
     const age = Number.isFinite(rel) ? now - rel : Infinity;
     const has = (re: RegExp) => [...c.sources].some((s) => re.test(s));
     const sem = semanticFeatures(r, !!c.vec, scale);
+    const more = measured(t, now, like, moods);
+    c.mood = more.mood;
     c.x = [
       1,
       sem[1],
@@ -376,8 +503,13 @@ export const scoreCandidates = (cands: Candidate[], profile: Profile, seedVecs: 
       has(/^tidal-(dd|newrel)/) ? 1 : 0,
       sem[13],
       sem[14],
+      ...more.x,
+      has(/^radio:/) ? 1 : 0,
+      has(/^simartist:/) ? 1 : 0,
+      has(/^tidal-daily/) ? 1 : 0,
+      has(/^follow/) ? 1 : 0,
     ].map(round);
-    c.score = sigmoid(logit(c.x, explore));
+    c.score = sigmoid(logit(c.x, explore) + steerTerm(c.mood, steer));
     c.cluster = r.cluster;
   });
   return { ...base, scale };
@@ -393,7 +525,7 @@ export const scoreCandidates = (cands: Candidate[], profile: Profile, seedVecs: 
 export const remeasureOldPicks = (ctx: TasteContext, vectorOf: (id: string) => Float32Array | null) => {
   let done = 0;
   for (const [id, rec] of Object.entries(state.recommended)) {
-    if (!rec.old || rec.space === SPACE || rec.x.length !== PRIOR.length) continue;
+    if (!rec.old || rec.space === SPACE || !usable(rec.x)) continue;
     const t = tracks[id];
     // (no details to be had: its taste-space features stay unknown, and it isn't tried again)
     if (!t) {
@@ -426,9 +558,17 @@ export const selectPlaylist = (
   explore: number,
   isKnownArtist: (c: Candidate) => boolean = () => false,
   knownCap = size,
+  /** Picks that share a group (say, found from the same song) are held to `groupCap` of them */
+  groupOf: (c: Candidate) => string | null = () => null,
+  groupCap = 3,
 ) => {
   const chosen: Candidate[] = [];
   let known = 0;
+  const groups = new Map<string, number>();
+  const groupFull = (c: Candidate) => {
+    const g = groupOf(c);
+    return g !== null && (groups.get(g) ?? 0) >= groupCap;
+  };
   const usedArtists = new Set<string>();
   const usedAlbums = new Set<string>();
   const usedTitles = new Set<string>();
@@ -436,9 +576,12 @@ export const selectPlaylist = (
     !c.t.artists.some((a) => usedArtists.has(a.id)) &&
     !(c.t.album && usedAlbums.has(c.t.album.id)) &&
     !usedTitles.has(titleKey(c.t)) &&
-    (known < knownCap || !isKnownArtist(c));
+    (known < knownCap || !isKnownArtist(c)) &&
+    !groupFull(c);
   const take = (c: Candidate) => {
     chosen.push(c);
+    const g = groupOf(c);
+    if (g !== null) groups.set(g, (groups.get(g) ?? 0) + 1);
     if (isKnownArtist(c)) known++;
     c.t.artists.forEach((a) => usedArtists.add(a.id));
     if (c.t.album) usedAlbums.add(c.t.album.id);
@@ -522,15 +665,20 @@ const keyClash = (a: Candidate, b: Candidate) => {
   return step === 1 && ka.minor === kb.minor ? 0.1 : 1;
 };
 
-// Open with the strongest pick, then walk to whatever flows best from the previous track
-// (similar sound, close tempo, compatible key) while keeping strong picks early.
-export const sequence = (picks: Candidate[]) => {
+// Open with the strongest picks, then walk to whatever flows best from the previous track (similar sound, close
+// tempo, compatible key, no jump in energy) while keeping strong picks early. The opening is by strength alone, no
+// more than two from one taste: most days only the first few tracks of a playlist get played (of the picks in
+// places 1-3 a third were, of those in 11-15 an eighth), so that is where the surest ones go.
+export const sequence = (picks: Candidate[], lead = Math.min(4, Math.floor(picks.length / 3))) => {
   if (picks.length < 3) return picks;
   const maxScore = Math.max(...picks.map((p) => p.score!));
-  const left = [...picks];
-  const first = left.reduce((a, b) => (a.score! >= b.score! ? a : b));
-  const out = [first];
-  left.splice(left.indexOf(first), 1);
+  const left = [...picks].sort((a, b) => b.score! - a.score!);
+  const out: Candidate[] = [];
+  while (out.length < Math.max(1, lead)) {
+    const next = left.find((c) => c.cluster === undefined || c.cluster < 0 || out.filter((o) => o.cluster === c.cluster).length < 2) ?? left[0];
+    out.push(next);
+    left.splice(left.indexOf(next), 1);
+  }
   while (left.length) {
     const prev = out[out.length - 1];
     const pos = out.length / picks.length;
@@ -541,7 +689,8 @@ export const sequence = (picks: Candidate[]) => {
       const tempo = prev.t.bpm && c.t.bpm ? Math.min(1, Math.abs(prev.t.bpm - c.t.bpm) / 40) : 0.3;
       // Same cluster back to back is fine, but not three in a row
       const run = out.length >= 2 && out[out.length - 2].cluster === prev.cluster && prev.cluster === c.cluster ? 0.15 : 0;
-      const v = 0.45 * sim + (0.45 - 0.25 * pos) * (c.score! / maxScore) - 0.15 * tempo - 0.08 * keyClash(prev, c) - run;
+      const lift = prev.mood && c.mood ? Math.abs(prev.mood.e - c.mood.e) : 0.15;
+      const v = 0.45 * sim + (0.45 - 0.25 * pos) * (c.score! / maxScore) - 0.15 * tempo - 0.08 * keyClash(prev, c) - 0.2 * lift - run;
       if (v > topV) (topV = v), (top = c);
     }
     out.push(top);

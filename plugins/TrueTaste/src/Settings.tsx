@@ -1,10 +1,13 @@
 import { redux } from "@luna/lib";
-import { LunaButtonSetting, LunaNumberSetting, LunaSettings, LunaSwitchSetting } from "@luna/ui";
+import { LunaButtonSetting, LunaNumberSetting, LunaSelectItem, LunaSelectSetting, LunaSettings, LunaSwitchSetting } from "@luna/ui";
 import React from "react";
 import { settings, type PluginSettings } from "./config";
 import { exportData, flush, importData, markDirty, resetAll, state } from "./db";
-import { bringUpToDate, getStatus, onStatus, runDiscovery } from "./engine";
+import { bringUpToDate, getStatus, KEEPERS_NAME, onStatus, runDiscovery } from "./engine";
+import { MOOD_CHOICES, type MoodSetting } from "./mood";
+import { FEATURES, pickStats, whatCounts } from "./rank";
 import { clearProfile, getDataDir, openBackup, saveBackup } from "./store.native";
+import { genreTastes } from "./taste";
 
 export { settings };
 
@@ -17,6 +20,67 @@ const ago = (t: number) => {
 };
 
 const box: React.CSSProperties = { padding: "12px 14px", borderRadius: 8, background: "rgba(255,255,255,0.05)", fontSize: 13, lineHeight: 1.6 };
+const head: React.CSSProperties = { marginTop: 12, fontWeight: 600 };
+const dim: React.CSSProperties = { opacity: 0.75 };
+const ACCENT = "#33ffee";
+
+// What each thing the ranker weighs is, the way you'd say it
+const MEASURES: Record<(typeof FEATURES)[number], string> = {
+  bias: "",
+  sem: "sounding like what you love",
+  cluster: "sitting in the middle of one of your tastes",
+  neg: "resembling what you skip",
+  graph: "how strongly TIDAL links it to your songs",
+  sources: "several sources agreeing",
+  artistAff: "artists you already like",
+  newArtist: "artists new to you",
+  skipRate: "artists you tend to skip",
+  popFit: "your usual popularity",
+  bpmFit: "your usual tempo",
+  fresh: "recent releases",
+  tidalPick: "TIDAL's own discovery picks",
+  noVec: "tracks TIDAL has no genre for",
+  feel: "the feel of what you love",
+  like: "genres you stay with",
+  depth: "deep cuts over chart songs",
+  newness: "newer music",
+  explFit: "explicit or clean, like what you stay with",
+  mood: "the mood of your last days",
+  radio: "track radio finds",
+  simArtist: "finds from similar artists",
+  daily: "TIDAL's daily mixes",
+  follow: "follow-ups to picks you loved",
+};
+
+/** One line of the mood picture: where your usual, your last days and today's playlist sit between two ends */
+const MoodLine = ({ from, to, marks }: { from: string; to: string; marks: { at?: number; color: string; title: string }[] }) => (
+  <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+    <div style={{ width: 46, textAlign: "right", ...dim }}>{from}</div>
+    <div style={{ flex: 1, height: 6, borderRadius: 3, background: "rgba(255,255,255,0.1)", position: "relative" }}>
+      {marks.map(
+        (m) =>
+          m.at !== undefined && (
+            <div
+              key={m.title}
+              title={m.title}
+              style={{ position: "absolute", left: `calc(${Math.round(m.at * 100)}% - 5px)`, top: -2, width: 10, height: 10, borderRadius: 5, background: m.color, boxShadow: "0 0 0 2px rgba(0,0,0,0.35)" }}
+            />
+          ),
+      )}
+    </div>
+    <div style={{ width: 46, ...dim }}>{to}</div>
+  </div>
+);
+
+const Chips = ({ items, color }: { items: string[]; color: string }) => (
+  <span>
+    {items.map((g) => (
+      <span key={g} style={{ display: "inline-block", margin: "2px 6px 2px 0", padding: "0 8px", borderRadius: 10, background: color }}>
+        {g}
+      </span>
+    ))}
+  </span>
+);
 
 const TasteProfile = () => {
   const [status, setStatus] = React.useState(getStatus());
@@ -30,6 +94,25 @@ const TasteProfile = () => {
   }, []);
 
   const run = state.lastRun;
+  // (read from everything you've played: worked out when the page opens and after a run, not on every redraw)
+  const facts = React.useMemo(() => {
+    try {
+      const tastes = genreTastes(undefined, 20);
+      const counts = whatCounts();
+      return {
+        stay: tastes.filter((g) => g.like >= 0.08).slice(0, 6).map((g) => g.genre),
+        leave: tastes.filter((g) => g.like <= -0.08).slice(-6).reverse().map((g) => g.genre),
+        week: pickStats(7),
+        month: pickStats(30),
+        more: counts.filter((f) => f.effect > 0).slice(0, 5).map((f) => MEASURES[f.feature]),
+        less: counts.filter((f) => f.effect < 0).slice(0, 3).map((f) => MEASURES[f.feature]),
+      };
+    } catch {
+      return null;
+    }
+  }, [status.running, run?.at]);
+  const went = (s: { made: number; played: number; well: number }) => (s.played ? `${s.played} of ${s.made} played, ${s.well} went well (${Math.round((100 * s.well) / s.played)}%)` : `${s.made} made, none played yet`);
+  const mood = run?.mood;
   return (
     <div style={box}>
       <div style={{ fontWeight: 600, marginBottom: 4 }}>
@@ -43,6 +126,11 @@ const TasteProfile = () => {
           <div style={{ opacity: 0.75 }}>
             Ranker trained on {state.trainedExamples} of your reactions · {state.events.length} listens tracked · {Object.keys(state.feedback).length} 👍/👎
           </div>
+          {facts && facts.month.made > 0 && (
+            <div style={dim}>
+              Picks of the last 7 days: {went(facts.week)} · last 30 days: {went(facts.month)}
+            </div>
+          )}
           {run.listeningShare !== undefined && (
             <div style={{ opacity: 0.75 }}>
               Taste from {Math.round(run.listeningShare * 100)}% listening, {Math.round((1 - run.listeningShare) * 100)}% saved library · {run.newArtists ?? "?"}/{run.tracks} picks by artists new to you
@@ -66,11 +154,76 @@ const TasteProfile = () => {
               <div style={{ width: 70, textAlign: "right", opacity: 0.75 }}>{c.tracks} tracks</div>
             </div>
           ))}
+          {mood && (mood.usual || mood.playlist) && (
+            <>
+              <div style={head}>
+                Mood{mood.name ? `: today's playlist is ${mood.name}` : ""}
+                {mood.steered ? ` (leaning ${/than your usual|last days/.test(mood.steered) ? `to your last days${/than/.test(mood.steered) ? `, ${mood.steered}` : ""}` : `${mood.steered}, as you asked`})` : ""}
+              </div>
+              {[0, 1].map((i) => (
+                <MoodLine
+                  key={i}
+                  from={i ? "dark" : "calm"}
+                  to={i ? "bright" : "lively"}
+                  marks={[
+                    { at: mood.usual?.[i], color: "rgba(255,255,255,0.45)", title: "Your usual" },
+                    { at: mood.lately?.[i], color: "#ffffff", title: "What you've played these days" },
+                    { at: mood.playlist?.[i], color: ACCENT, title: "Today's playlist" },
+                  ]}
+                />
+              ))}
+              <div style={{ ...dim, marginTop: 2 }}>
+                <span style={{ color: "rgba(255,255,255,0.6)" }}>●</span> your usual · <span style={{ color: "#fff" }}>●</span> these days · <span style={{ color: ACCENT }}>●</span> today's playlist
+              </div>
+            </>
+          )}
+          {facts && (facts.stay.length > 0 || facts.leave.length > 0) && (
+            <>
+              <div style={head}>When it comes on (whatever you play most)</div>
+              {facts.stay.length > 0 && (
+                <div>
+                  <span style={dim}>You stay with: </span>
+                  <Chips items={facts.stay} color="rgba(51,255,238,0.18)" />
+                </div>
+              )}
+              {facts.leave.length > 0 && (
+                <div>
+                  <span style={dim}>You cut short: </span>
+                  <Chips items={facts.leave} color="rgba(255,120,120,0.2)" />
+                </div>
+              )}
+            </>
+          )}
+          {facts && (facts.more.length > 0 || facts.less.length > 0) && (
+            <>
+              <div style={head}>What decides your picks, learned from how the earlier ones went</div>
+              {facts.more.length > 0 && <div style={dim}>Speaks for a track, strongest first: {facts.more.join(", ")}</div>}
+              {facts.less.length > 0 && <div style={dim}>Speaks against: {facts.less.join(", ")}</div>}
+            </>
+          )}
+          {run.picks && run.picks.length > 0 && (
+            <details style={{ marginTop: 12 }}>
+              <summary style={{ fontWeight: 600, cursor: "pointer" }}>Today's picks, and why each one</summary>
+              {run.picks.map((p, i) => (
+                <div key={p.id} style={{ marginTop: 4 }}>
+                  {i + 1}. {p.artist} - {p.title}
+                  <div style={{ ...dim, paddingLeft: 18 }}>
+                    {p.why}
+                    {p.taste ? ` · ${p.taste}` : ""}
+                    {p.mood ? ` · ${p.mood}` : ""}
+                  </div>
+                </div>
+              ))}
+            </details>
+          )}
         </>
       )}
     </div>
   );
 };
+
+// (not among the components Luna's types list, as in the DJ's settings)
+const LunaTextSetting = (window as any).luna?.ui?.LunaTextSetting as React.ComponentType<any> | undefined;
 
 export const Settings = () => {
   const [running, setRunning] = React.useState(getStatus().running);
@@ -89,7 +242,7 @@ export const Settings = () => {
     settings[key] = val;
     setSwitches({ ...settings });
   };
-  const toggle = (key: "enabled" | "allowExplicit" | "excludeAI" | "notify" | "bestQuality", desc: string, title: string) => (
+  const toggle = (key: "enabled" | "allowExplicit" | "excludeAI" | "notify" | "bestQuality" | "keepLoved", desc: string, title: string) => (
     <LunaSwitchSetting
       title={title}
       desc={desc}
@@ -142,6 +295,43 @@ export const Settings = () => {
         value={settings.exploration}
         onNumber={(n: number) => set("exploration", n)}
       />
+
+      <LunaSelectSetting
+        title="Mood"
+        desc="Where the playlist leans. Following your mood, it goes where what you've played the last days sits against your usual (calmer, livelier, darker, brighter), the more so the further that is. A mood you ask for is found inside your own taste, not outside it"
+        value={switches.mood ?? "auto"}
+        onChange={(e: any) => set("mood", e.target.value as MoodSetting)}
+      >
+        {MOOD_CHOICES.map((m) => (
+          <LunaSelectItem key={m.id} value={m.id}>
+            {m.name}
+          </LunaSelectItem>
+        ))}
+      </LunaSelectSetting>
+
+      <LunaSelectSetting title="Released" desc="How old the music may be" value={switches.era ?? "any"} onChange={(e: any) => set("era", e.target.value as PluginSettings["era"])}>
+        <LunaSelectItem value="any">Any time</LunaSelectItem>
+        <LunaSelectItem value="10">The last 10 years</LunaSelectItem>
+        <LunaSelectItem value="5">The last 5 years</LunaSelectItem>
+        <LunaSelectItem value="2">The last 2 years</LunaSelectItem>
+        <LunaSelectItem value="1">The last year</LunaSelectItem>
+      </LunaSelectSetting>
+
+      {LunaTextSetting && (
+        <LunaTextSetting
+          title="Never these genres"
+          desc={'Genres that are never picked, as TIDAL names them, separated by commas: "country, metal". A name also covers what is filed under it ("metal" is death metal too)'}
+          sx={{ height: "80%", marginTop: 0.25, minWidth: 280 }}
+          value={switches.neverGenres ?? ""}
+          onChange={(e: any) => set("neverGenres", String(e.target.value ?? ""))}
+        />
+      )}
+
+      {toggle(
+        "keepLoved",
+        `Add the picks you loved (a 👍, a heart, or played to the end twice) to a playlist of their own, "${KEEPERS_NAME}", so they aren't gone with the day's playlist. Only ever added to: what you take out stays out`,
+        "Keep what I loved",
+      )}
 
       {toggle("excludeAI", "Leave out tracks TIDAL marks as AI-generated", "Skip AI-generated music")}
       {toggle("allowExplicit", "Include tracks marked explicit", "Allow explicit")}

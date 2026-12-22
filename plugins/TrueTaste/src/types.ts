@@ -45,7 +45,11 @@ export type Recommendation = {
   learned?: 1;
   space?: number; // the taste space x was measured in (rank.ts SPACE)
   old?: 1; // measured in an older taste space: its taste-space features are unknown for training
+  why?: string; // why it was picked, in words (for you to read)
 };
+
+/** One of the day's picks, as the settings page lists them */
+export type PickNote = { id: string; title: string; artist: string; why: string; taste?: string; mood?: string };
 
 export type State = {
   version: 1;
@@ -62,6 +66,11 @@ export type State = {
   recentTracks: Record<string, number>; // TIDAL "recently played" (all devices) → estimated time
   recentArtists: Record<string, number>; // artists/albums you recently played → estimated time
   feedback: Record<string, Feedback>; // 👍/👎 from the player bar
+  playlistAdds: Record<string, number>; // tracks you put in one of your playlists → when that was noticed
+  shown: Record<string, { n: number; at: number }>; // how many times a track has been a pick, and when last
+  pickArtists: Record<string, number>; // artistId → the last time a song of theirs was a pick
+  keepersId?: string; // the playlist the picks you loved are kept in (the "Keep what I loved" setting)
+  kept: Record<string, number>; // picks put there → when
   lastAdaptAt?: number; // last early refresh because your taste moved
   space?: number; // the taste space the data was last brought up to (rank.ts SPACE)
   remake?: string; // a reason to make today's playlist again (after an update changed how it's made)
@@ -88,6 +97,8 @@ export type State = {
     drift?: number; // 0 = same as always, 1 = completely new phase
     listeningShare?: number; // how much of the taste came from listening vs your saved library
     newArtists?: number; // picks by artists not in your library
+    picks?: PickNote[]; // the playlist, in order, with why each is in it
+    mood?: { name: string; usual?: [number, number]; lately?: [number, number]; playlist?: [number, number]; steered?: string }; // [energy, brightness]
   };
 };
 
@@ -104,6 +115,10 @@ export const emptyState = (): State => ({
   recentTracks: {},
   recentArtists: {},
   feedback: {},
+  playlistAdds: {},
+  shown: {},
+  pickArtists: {},
+  kept: {},
   favArtists: [],
   historyTracks: {},
   historyMonths: [],

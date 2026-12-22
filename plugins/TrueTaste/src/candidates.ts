@@ -3,7 +3,7 @@
 import * as api from "./api";
 import { state, tracks } from "./db";
 import type { Profile } from "./profile";
-import type { Cluster } from "./rank";
+import { trainingRows, type Cluster } from "./rank";
 
 export type Pool = Map<string, { graph: number; sources: Set<string> }>;
 
@@ -95,18 +95,22 @@ export const gatherCandidates = async (profile: Profile, clusters: Cluster[], un
     return shuffled.slice(0, artistQuota[k]);
   });
   const newArtists = new Map<string, number>();
+  // (which of your artists led to each one most: said in "why this pick")
+  const ledBy = new Map<string, { a: string; w: number }>();
   for (const a of seedArtists) {
     const similar = await safe(api.similarArtists(a), [], log, `similarArtists ${a}`);
     similar.forEach((sa, i) => {
       if ((profile.artistFamiliarity.get(sa) ?? 0) > 0) return;
-      newArtists.set(sa, (newArtists.get(sa) ?? 0) + (0.3 + (profile.artistAffinity.get(a) ?? 0)) * rankDecay(i, 8));
+      const w = (0.3 + (profile.artistAffinity.get(a) ?? 0)) * rankDecay(i, 8);
+      newArtists.set(sa, (newArtists.get(sa) ?? 0) + w);
+      if (w > (ledBy.get(sa)?.w ?? 0)) ledBy.set(sa, { a, w });
     });
   }
   const expand = [...newArtists.entries()].sort((a, b) => b[1] - a[1]).slice(0, 30);
   const maxNew = expand[0]?.[1] ?? 1;
   for (const [a, score] of expand) {
     const ids = await safe(api.artistTopTracks(a, 6), [], log, `toptracks ${a}`);
-    ids.forEach((id, i) => addTo(pool, id, `simartist:${a}`, 0.8 * (score / maxNew) * rankDecay(i, 3)));
+    ids.forEach((id, i) => addTo(pool, id, `simartist:${a}|${ledBy.get(a)?.a ?? ""}`, 0.8 * (score / maxNew) * rankDecay(i, 3)));
   }
 
   // 5) TIDAL's own personal mixes: not thrown away, just re-ranked against your real taste
@@ -120,6 +124,20 @@ export const gatherCandidates = async (profile: Profile, clusters: Cluster[], un
     ids.forEach((id, i) => addTo(pool, id, `${kind}:${mix.id}`, w * rankDecay(i, 20)));
   }
 
-  log(`Candidate pool: ${pool.size} tracks from ${seeds.length} seeds, ${seedArtists.length} seed artists, ${expand.length} new artists`);
+  // 6) Follow-through: a pick you loved these weeks leads on to what TIDAL plays next to it. The newest ones first,
+  // not the ones followed up in the last few days
+  const loved = trainingRows(now)
+    .filter((r) => now - r.at < 21 * DAY && r.y >= 0.9 && now - (state.seedsUsed[r.id] ?? 0) > 4 * DAY)
+    .sort((a, b) => b.at - a.at)
+    .slice(0, 4);
+  for (const r of loved) {
+    state.seedsUsed[r.id] = now;
+    const ids = await safe(api.similarTracks(r.id), [], log, `similarTracks ${r.id}`);
+    ids.forEach((id, i) => addTo(pool, id, `follow:${r.id}`, 0.7 * rankDecay(i)));
+  }
+
+  log(
+    `Candidate pool: ${pool.size} tracks from ${seeds.length} seeds, ${seedArtists.length} seed artists, ${expand.length} new artists${loved.length ? `, ${loved.length} picks you loved (${loved.map((r) => tracks[r.id]?.title ?? r.id).join(", ")})` : ""}`,
+  );
   return pool;
 };

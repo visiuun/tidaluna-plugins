@@ -6,7 +6,7 @@ import { appendLog, readDoc, writeDoc } from "./store.native";
 import { emptyState, type ArtistInfo, type State, type Track } from "./types";
 
 const MAX_EVENTS = 20000;
-const MAX_TRACKS = 12000;
+const MAX_TRACKS = 16000;
 const MAX_ARTISTS = 8000;
 
 export let state: State = emptyState();
@@ -72,7 +72,15 @@ const prune = () => {
   const monthAgo = Date.now() - 60 * 864e5;
   for (const [id, r] of Object.entries(state.recommended)) if (r.at < monthAgo) delete state.recommended[id];
   for (const [id, t] of Object.entries(state.seedsUsed)) if (t < monthAgo) delete state.seedsUsed[id];
-  tracks = keepNewest(tracks, MAX_TRACKS, (t) => t.fetchedAt);
+  const yearAgo = Date.now() - 400 * 864e5;
+  for (const [id, at] of Object.entries(state.playlistAdds ?? {})) if (at < yearAgo) delete state.playlistAdds[id];
+  for (const [id, s] of Object.entries(state.shown ?? {})) if (s.at < yearAgo) delete state.shown[id];
+  for (const [a, at] of Object.entries(state.pickArtists ?? {})) if (at < monthAgo) delete state.pickArtists[a];
+  // The details of what you've reacted to stay first (the taste and mood models read them), then the newest
+  if (Object.keys(tracks).length > MAX_TRACKS) {
+    const need = new Set<string>([...state.events.map((e) => e.id), ...Object.keys(state.feedback ?? {}), ...Object.keys(state.recommended), ...Object.keys(state.playlistAdds ?? {})]);
+    tracks = keepNewest(tracks, MAX_TRACKS, (t) => t.fetchedAt + (need.has(t.id) ? 1e12 : 0));
+  }
   if (Object.keys(artists).length > MAX_ARTISTS) {
     // The artists of the tracks kept, then any others up to the limit
     const keep: Record<string, ArtistInfo> = {};

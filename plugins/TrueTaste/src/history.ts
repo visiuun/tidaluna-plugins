@@ -38,6 +38,12 @@ export const onTrackChange = (fn: (id: string | null) => void) => {
 export const currentTrackId = () => current?.id ?? null;
 export const playingOurPlaylist = () => !!current?.dd;
 export const feedbackFor = (id: string | null) => (id ? state.feedback[id]?.v : undefined);
+/** Why the track playing was picked, when it is one of TrueTaste's picks */
+export const whyFor = (id: string | null) => {
+  if (!id) return undefined;
+  const pick = id === current?.id ? current.pick : pickFor(id);
+  return pick ? state.recommended[pick]?.why : undefined;
+};
 
 /**
  * 👍 / 👎 on what's playing. Pressing the same one again takes it back. 👎 also skips, like hiding a

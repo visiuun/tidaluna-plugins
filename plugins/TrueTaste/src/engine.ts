@@ -3,17 +3,35 @@ import { Playlist, redux } from "@luna/lib";
 import * as api from "./api";
 import { gatherCandidates } from "./candidates";
 import { artists, flush, markDirty, state, tracks, writeLog } from "./db";
-import { labelFor } from "./genres";
+import { artistGenres, canonGenre, labelFor, trackGenres } from "./genres";
+import { moodFit, moodName, moodShift, moodTarget, type Mood, type MoodTarget } from "./mood";
 import { blendSeeds, buildProfile, titleKey, VERSION_RE, versionText, type Clocks, type Mix, type Profile } from "./profile";
-import { clusterSeeds, hasOldPicks, migrateRecommendations, refit, remeasureOldPicks, scoreCandidates, selectPlaylist, sequence, SPACE, type Candidate } from "./rank";
+import {
+  clusterSeeds,
+  currentMoods,
+  hasOldPicks,
+  measureOldPicks,
+  migrateRecommendations,
+  oldPicksToRead,
+  refit,
+  remeasureOldPicks,
+  scoreCandidates,
+  selectPlaylist,
+  sequence,
+  SPACE,
+  trainingRows,
+  type Candidate,
+} from "./rank";
 import { settings } from "./config";
 import { bestVersion, bestVersionSource } from "./quality";
-import type { State, Track } from "./types";
+import { genreTastes, likeModel } from "./taste";
+import type { PickNote, State, Track } from "./types";
 import { dot, normalize, tagSpaceSize } from "./tagspace";
 import { trackVector, trackVectors } from "./vectors";
 
 const DAY = 864e5;
 export const PLAYLIST_NAME = "Your Daily Discovery";
+export const KEEPERS_NAME = "Discovered with TrueTaste";
 
 // ------------------ STATUS ------------------
 export type Status = { running: boolean; stage: string; error?: string };
@@ -101,6 +119,16 @@ const syncLibrary = async () => {
       else followed[t.id] = 1;
     }
   }
+  // Songs you put in one of your playlists since the last read: kept on purpose, as good as a heart. Not on the first
+  // read, not a whole playlist turning up at once, and not what TrueTaste itself keeps for you (see keepLovedPicks)
+  const before = state.playlistTracks;
+  if (Object.keys(before).length) {
+    const added = Object.keys(own).filter((id) => !(id in before) && !state.kept[id]);
+    if (added.length && added.length <= 60) {
+      for (const id of added) state.playlistAdds[id] ??= now;
+      log(`Put in your playlists since the last read: ${added.length} songs`);
+    }
+  }
   state.playlistTracks = own;
   state.followedTracks = followed;
 
@@ -167,23 +195,82 @@ const ensureTracks = async (ids: string[]) => {
   markDirty("tracks", "artists");
 };
 
+// (what you've played and can't be read any more, e.g. taken off TIDAL: not asked for again until TIDAL restarts)
+const gone = new Set<string>();
+/**
+ * The details of what you've played (TIDAL's genres, tempo, key: what the taste and mood models read), the newest
+ * first and so many a run, and of earlier picks waiting to be measured (rank.ts measureOldPicks)
+ */
+const readListened = async () => {
+  const unread = [...new Set(state.events.map((e) => e.id).reverse())].filter((id) => !tracks[id] && !gone.has(id)).slice(0, 800);
+  const ids = [...unread, ...oldPicksToRead().filter((id) => !gone.has(id))];
+  if (!ids.length) return;
+  setStatus({ stage: "Reading what you've played" });
+  const before = Object.keys(tracks).length;
+  await ensureTracks(ids);
+  const got = ids.filter((id) => tracks[id]).length;
+  // (nothing at all came back: the connection, not the songs)
+  if (got) for (const id of ids) if (!tracks[id]) gone.add(id);
+  log(`Read the details of ${got} of ${ids.length} songs you've played (${Object.keys(tracks).length - before} new)`);
+};
+
 // ------------------ FILTERS ------------------
-const keep = (t: Track, profile: Profile, blocks: api.Blocks, now: number) => {
+/** What the last weeks say about what not to pick today, and what you asked never to get */
+type Lately = { turnedDown: Set<string>; wentWell: Set<string>; never: string[]; since: number | null };
+const lately = (now: number): Lately => {
+  const turnedDown = new Set<string>();
+  const wentWell = new Set<string>();
+  for (const r of trainingRows(now)) {
+    const lead = tracks[r.id]?.artists[0]?.id;
+    if (!lead || now - r.at > 30 * DAY) continue;
+    if (r.y >= 0.6) wentWell.add(lead);
+    else if (r.y <= 0.2) turnedDown.add(lead);
+  }
+  for (const a of wentWell) turnedDown.delete(a);
+  const never = (settings.neverGenres ?? "").split(/[,;\n]/).map(canonGenre).filter(Boolean);
+  const years = Number(settings.era);
+  return { turnedDown, wentWell, never, since: years > 0 ? now - years * 365.25 * DAY : null };
+};
+/** A track's genres as TIDAL files it, or what its artist usually is */
+const soundOf = (t: Track) => {
+  const own = trackGenres(t);
+  if (own.length) return own;
+  const lead = t.artists[0]?.id;
+  return lead ? artistGenres(lead).slice(0, 2).map(([g]) => g) : [];
+};
+/** "metal" is also "death metal" and "metalcore" is not: the words of the genre you named, in a row */
+const inGenre = (genre: string, named: string) => ` ${genre} `.includes(` ${named} `);
+// A file somebody uploaded under its file name
+const FILE_NAME = /\.(mp3|wav|flac|m4a|aac|ogg|aiff?)\b|^track ?\d+$|^\d+[ ._-]+track\b/i;
+
+const keep = (t: Track, profile: Profile, blocks: api.Blocks, now: number, ctx: Lately) => {
   if (!t.available || blocks.tracks.has(t.id) || t.artists.some((a) => blocks.artists.has(a.id))) return "blocked/unavailable";
   if (profile.known.has(t.id) || profile.knownTitles.has(titleKey(t)) || (t.isrc && profile.knownIsrcs.has(t.isrc))) return "already in your library";
   if (settings.excludeAI && t.ai) return "ai";
   if (!settings.allowExplicit && t.explicit) return "explicit";
   if (t.duration < 75 || t.duration > 900) return "length";
+  if (ctx.never.length && soundOf(t).some((g) => ctx.never.some((n) => inGenre(g, n)))) return "genre you never want";
+  if (ctx.since) {
+    const released = Date.parse(t.album?.releaseDate ?? "");
+    if (Number.isFinite(released) && released < ctx.since) return "older than you asked for";
+  }
   const vt = versionText(t);
-  if (VERSION_RE.junk.test(vt)) return "junk version";
+  if (VERSION_RE.junk.test(vt) || FILE_NAME.test(t.title.trim())) return "junk version";
   if (VERSION_RE.live.test(vt) && profile.versionTaste.live < 0.08) return "live";
   if (VERSION_RE.remix.test(vt) && profile.versionTaste.remix < 0.1) return "remix";
   if (VERSION_RE.acoustic.test(vt) && profile.versionTaste.acoustic < 0.05) return "acoustic";
   if (VERSION_RE.altered.test(vt) && profile.versionTaste.altered < 0.04) return "sped up/slowed";
   const rec = state.recommended[t.id];
   if (rec && now - rec.at < 21 * DAY) return "recently recommended";
-  if ((profile.artistSkipRate.get(t.artists[0]?.id ?? "") ?? 0) >= 0.75) return "artist you skip";
+  // (a song you played is known to you from then on; one that was a pick twice and never got a play has had its turn)
+  const shown = state.shown[t.id];
+  if (shown && shown.n >= 2 && now - shown.at < 180 * DAY) return "picked twice, never played";
+  const lead = t.artists[0]?.id ?? "";
+  if ((profile.artistSkipRate.get(lead) ?? 0) >= 0.75) return "artist you skip";
   if (t.artists.some((a) => profile.dislikedArtists.has(a.id))) return "artist you 👎";
+  if (ctx.turnedDown.has(lead)) return "artist whose pick you turned down";
+  // Another day, other artists: one whose pick you took to may come back at once
+  if (!ctx.wentWell.has(lead) && now - (state.pickArtists[lead] ?? 0) < 4 * DAY) return "artist picked these days";
   return null;
 };
 
@@ -224,7 +311,7 @@ const writePlaylist = async (ids: string[], description: string) => {
 // pick did (new to you, not blocked, explicit/AI settings, not recently recommended...) and keeps the playlist's rules:
 // one track per artist and per album, and no more picks by artists you know. Otherwise, or if the lookup fails, the
 // pick stays as it is. Returns pick id → the id to put in the playlist, for the picks that change.
-const bestVersions = async (picks: Candidate[], profile: Profile, blocks: api.Blocks, now: number, knownArtist: (t: Track) => boolean) => {
+const bestVersions = async (picks: Candidate[], profile: Profile, blocks: api.Blocks, now: number, ctx: Lately, knownArtist: (t: Track) => boolean) => {
   const found = new Map<string, string>();
   for (const [i, p] of picks.entries()) {
     setStatus({ stage: `Finding the best quality versions (${i + 1}/${picks.length})` });
@@ -256,7 +343,8 @@ const bestVersions = async (picks: Candidate[], profile: Profile, blocks: api.Bl
     const id = found.get(p.t.id);
     if (!id) return;
     const t = tracks[id];
-    const why = t ? (keep(t, profile, blocks, now) ?? conflict(t, i)) : "no details";
+    // (it is by the artist of the pick it stands in for: that this artist is in today's picks is no objection)
+    const why = t ? (keep(t, profile, blocks, now, { ...ctx, wentWell: new Set(t.artists.map((a) => a.id)) }) ?? conflict(t, i)) : "no details";
     if (why) return void kept.push(`${p.t.id} (${id}: ${why})`);
     final[i] = t;
     swaps.set(p.t.id, id);
@@ -265,6 +353,77 @@ const bestVersions = async (picks: Candidate[], profile: Profile, blocks: api.Bl
     `Best quality (${bestVersionSource()}): ${swaps.size}/${picks.length} picks swapped for a better version${kept.length ? `; kept as they are: ${kept.join(", ")}` : ""}`,
   );
   return swaps;
+};
+
+// ------------------ WHY THIS PICK ------------------
+const songName = (id: string) => {
+  const t = tracks[id];
+  return t ? `${t.artists[0]?.name ?? "?"} - ${t.title}` : "";
+};
+/** Why a track is in the playlist, the way you'd say it: what led to it, then what else speaks for it */
+const whyPick = (p: Candidate, profile: Profile, liked: Map<string, number>, steer: MoodTarget | null, asked: boolean) => {
+  const from = (kind: string) => [...p.sources].filter((s) => s.startsWith(`${kind}:`)).map((s) => s.slice(kind.length + 1));
+  const parts: string[] = [];
+  const follow = from("follow").map(songName).filter(Boolean)[0];
+  const similar = from("similar").sort((a, b) => (profile.seeds.get(b) ?? 0) - (profile.seeds.get(a) ?? 0)).map(songName).filter(Boolean);
+  const near = from("simartist").map((s) => artists[s.split("|")[1]]?.name).filter(Boolean)[0];
+  const radio = from("radio").map(songName).filter(Boolean)[0];
+  if (follow) parts.push(`you loved ${follow}`);
+  else if (similar.length) parts.push(`close to ${similar[0]}${similar.length > 1 ? ` and ${similar.length - 1} more of yours` : ""}`);
+  else if (near) parts.push(`an artist close to ${near}`);
+  else if (radio) parts.push(`from the radio of ${radio}`);
+  if (from("tidal-dd").length) parts.push(parts.length ? "TIDAL's discovery mix has it too" : "from TIDAL's discovery mix for you, and it ranks high in your taste");
+  else if (from("tidal-newrel").length) parts.push("a new release TIDAL lined up for you");
+  else if (!parts.length && from("tidal-daily").length) parts.push("from one of your TIDAL daily mixes");
+  const genre = soundOf(p.t).sort((a, b) => (liked.get(b) ?? 0) - (liked.get(a) ?? 0))[0];
+  if (genre && (liked.get(genre) ?? 0) >= 0.08) parts.push(`you stay with ${genre}`);
+  if (asked && steer && p.mood && moodFit(p.mood, steer) >= 0.6) parts.push(`fits ${steer.name}`);
+  const text = parts.slice(0, 3).join(" · ");
+  return text ? text[0].toUpperCase() + text.slice(1) : "Fits your taste";
+};
+
+// ------------------ KEEPING WHAT YOU LOVED ------------------
+/**
+ * The picks you loved (a 👍, a heart, or played to the end twice), added to a playlist of their own, so they aren't
+ * gone when the day's playlist is. Only ever added to: what you take out of it stays out. A failure here never
+ * stops the day's playlist
+ */
+const keepLovedPicks = async (now: number) => {
+  if (!settings.keepLoved) return;
+  try {
+    const heardOut = new Map<string, number>();
+    for (const e of state.events) {
+      const rec = state.recommended[e.id];
+      if (rec && e.ratio >= 0.85 && e.t >= rec.at) heardOut.set(e.id, (heardOut.get(e.id) ?? 0) + 1);
+    }
+    const keptIsrcs = new Set(Object.keys(state.kept).map((id) => tracks[id]?.isrc).filter(Boolean));
+    const ids = Object.entries(state.recommended)
+      .filter(([id, rec]) => {
+        if (state.kept[id] || (tracks[id]?.isrc && keptIsrcs.has(tracks[id].isrc)) || state.feedback[id]?.v === -1) return false;
+        const liked = (state.likes[id] ?? 0) > rec.at && (state.unlikes[id] ?? 0) < state.likes[id];
+        return state.feedback[id]?.v === 1 || liked || (heardOut.get(id) ?? 0) >= 2;
+      })
+      .map(([id]) => id);
+    if (!ids.length) return;
+    let id = state.keepersId;
+    if (id && !(await api.playlistExists(id).catch(() => true))) id = undefined;
+    id ??= (await api.myPlaylists().catch(() => [])).find((p) => p.title === KEEPERS_NAME)?.uuid;
+    if (id) await api.addPlaylistTracks(id, ids);
+    else {
+      const description = "The picks from Your Daily Discovery you loved (a 👍, a heart, or played to the end twice), kept here by TrueTaste.";
+      const created = await api.politely(() => Playlist.create(KEEPERS_NAME, { description, mediaItems: ids.map((t) => ({ id: t, contentType: "track" as const })) }));
+      id = created ? String(created.uuid) : (await api.myPlaylists().catch(() => [])).find((p) => p.title === KEEPERS_NAME)?.uuid;
+      if (!id) throw new Error("created the playlist but couldn't find it afterwards");
+    }
+    state.keepersId = id;
+    for (const t of ids) state.kept[t] = now;
+    markDirty("state");
+    const names = ids.map(songName).filter(Boolean);
+    log(`Kept ${ids.length} picks you loved in "${KEEPERS_NAME}": ${names.slice(0, 12).join(" | ")}${names.length > 12 ? ` and ${ids.length - 12} more` : ""}`);
+  } catch (err) {
+    if (api.isAbort(err)) throw err;
+    log(`Keeping the picks you loved failed: ${(err as Error)?.message ?? err}`);
+  }
 };
 
 // ------------------ TASTE DRIFT ------------------
@@ -335,6 +494,10 @@ const run = async (reason: string) => {
     if (!state.librarySyncAt || now - state.librarySyncAt > 30 * 60e3) await syncLibrary();
     const blocks = await api.blocks();
     log(`Blocked: ${blocks.tracks.size} tracks, ${blocks.artists.size} artists`);
+    await readListened();
+    const measuredNow = measureOldPicks();
+    if (measuredNow) log(`Measured ${measuredNow} earlier picks on what 2.0 looks at (how their genres went with you, mood, how new, how far from the charts), each as things stood when it was picked`);
+    await keepLovedPicks(now);
 
     // Profile, with metadata for the tracks that define it
     let profile = buildProfile(now);
@@ -431,11 +594,12 @@ const run = async (reason: string) => {
     setStatus({ stage: "Reading candidate details" });
     await ensureTracks(byGraph.map(([id]) => id));
     const rejected: Record<string, number> = {};
+    const recent = lately(now);
     let cands: Candidate[] = [];
     for (const [id, c] of byGraph) {
       const t = tracks[id];
       if (!t) continue;
-      const why = keep(t, profile, blocks, now);
+      const why = keep(t, profile, blocks, now, recent);
       if (why) {
         rejected[why] = (rejected[why] ?? 0) + 1;
         continue;
@@ -462,7 +626,18 @@ const run = async (reason: string) => {
 
     const explore = settings.exploration / 100;
     log(refit());
-    const ctx = scoreCandidates(cands, profile, seedVecs, negVecs, clusters, explore);
+    // The mood: where what you've played these days sits against your usual, or the one you asked for
+    const moods = currentMoods(now);
+    // (a setting saved before there was a mood has none: it follows yours)
+    const moodSetting = settings.mood ?? "auto";
+    const steer = moodTarget(moodSetting, moods);
+    const asked = moodSetting !== "auto" && moodSetting !== "usual";
+    const moodMoved = moodShift(moods);
+    const pair = (m: Mood | null | undefined): [number, number] | undefined => (m ? [Math.round(m.e * 100) / 100, Math.round(m.b * 100) / 100] : undefined);
+    log(
+      `Mood: your usual ${moods.usual ? `${moodName(moods.usual, true)} (energy ${moods.usual.e.toFixed(2)}, brightness ${moods.usual.b.toFixed(2)})` : "not known yet"}; these days ${moods.lately ? `${moodName(moods.lately, true)} (${moods.lately.e.toFixed(2)}, ${moods.lately.b.toFixed(2)})${moodMoved ? `, ${moodMoved}` : ""}` : "not enough played"}; the playlist ${steer ? `leans ${asked ? `${steer.name}, as asked` : "to these days"} (pull ${Math.round(steer.pull * 100)}%)` : "isn't steered"}`,
+    );
+    const ctx = scoreCandidates(cands, profile, seedVecs, negVecs, clusters, explore, steer);
     // Picks made while the taste space was built on Last.fm's tags: measured again on TIDAL's genres, the way today's
     // candidates were, and the ranker fitted again on them
     if (hasOldPicks()) {
@@ -471,22 +646,32 @@ const run = async (reason: string) => {
       const n = remeasureOldPicks(ctx, trackVector);
       log(`Measured ${n} earlier picks again on TIDAL's genres; ${refit()}`);
       await yieldToUi();
-      scoreCandidates(cands, profile, seedVecs, negVecs, clusters, explore);
+      scoreCandidates(cands, profile, seedVecs, negVecs, clusters, explore, steer);
     }
     // Discovery means new artists: only a few picks may come from artists already in your library
     const knownArtist = (t: Track) => t.artists.some((a) => (profile.artistFamiliarity.get(a.id) ?? 0) > 0);
     const isKnownArtist = (c: Candidate) => knownArtist(c.t);
     const knownCap = Math.max(1, Math.round(settings.size * (0.4 - 0.35 * explore)));
-    const picks = sequence(selectPlaylist(cands, clusters, settings.size, explore, isKnownArtist, knownCap));
+    // (and no more than three follow-ups to one pick you loved: one good day mustn't write the next)
+    const followed = (c: Candidate) => [...c.sources].find((s) => s.startsWith("follow:")) ?? null;
+    const picks = sequence(selectPlaylist(cands, clusters, settings.size, explore, isKnownArtist, knownCap, followed, 3));
     const newArtists = picks.filter((p) => !isKnownArtist(p)).length;
-    if (picks.length < 5) throw new Error(`Only ${picks.length} tracks survived ranking`);
-    const swaps = settings.bestQuality ? await bestVersions(picks, profile, blocks, now, knownArtist) : new Map<string, string>();
+    if (picks.length < 5) {
+      const yours = (rejected["genre you never want"] ?? 0) + (rejected["older than you asked for"] ?? 0);
+      throw new Error(`Only ${picks.length} tracks survived ranking${yours > cands.length ? `: the genres you never want and the release window leave too little (${yours} candidates turned away by them)` : ""}`);
+    }
+    const swaps = settings.bestQuality ? await bestVersions(picks, profile, blocks, now, recent, knownArtist) : new Map<string, string>();
+    const liked = new Map(genreTastes(likeModel(now)).map((g) => [g.genre, g.like]));
+    const whys = new Map(picks.map((p) => [p.t.id, whyPick(p, profile, liked, steer, asked)]));
+    const withMood = picks.filter((p) => p.mood);
+    const playlistMood = withMood.length ? { e: withMood.reduce((s, p) => s + p.mood!.e, 0) / withMood.length, b: withMood.reduce((s, p) => s + p.mood!.b, 0) / withMood.length } : null;
+    const moodWord = playlistMood ? moodName(playlistMood, true) : "";
 
     // Write
     setStatus({ stage: "Updating your playlist" });
     const labels = clusters.slice(0, 4).map((c) => c.label).filter(Boolean);
     const date = new Date(now).toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
-    const description = `New music picked for you every day from what you actually listen to, made locally by Luna.${labels.length ? ` Today: ${labels.join(" · ")}.` : ""} Updated ${date}.`;
+    const description = `New music picked for you every day from what you actually listen to, made locally by Luna.${labels.length ? ` Today: ${labels.join(" · ")}.` : ""}${moodWord && moodWord !== "balanced" ? ` Mood: ${moodWord}.` : ""} Updated ${date}.`;
     await writePlaylist(
       picks.map((p) => swaps.get(p.t.id) ?? p.t.id),
       description,
@@ -494,10 +679,24 @@ const run = async (reason: string) => {
 
     // A swapped pick is noted under both ids: the one in the playlist is what you play (and what plays, skips and
     // 👍/👎 credit), the other must not come back as a "new" pick tomorrow
+    const notes: PickNote[] = [];
     for (const p of picks) {
-      state.recommended[p.t.id] = { at: now, x: p.x!, space: SPACE };
+      const why = whys.get(p.t.id)!;
+      state.recommended[p.t.id] = { at: now, x: p.x!, space: SPACE, why };
       const swap = swaps.get(p.t.id);
-      if (swap) state.recommended[swap] = { at: now, x: [...p.x!], space: SPACE };
+      if (swap) state.recommended[swap] = { at: now, x: [...p.x!], space: SPACE, why };
+      const inList = swap ?? p.t.id;
+      state.shown[inList] = { n: (state.shown[inList]?.n ?? 0) + 1, at: now };
+      const lead = p.t.artists[0]?.id;
+      if (lead) state.pickArtists[lead] = now;
+      notes.push({
+        id: inList,
+        title: p.t.title,
+        artist: p.t.artists.map((a) => a.name).join(", "),
+        why,
+        taste: p.cluster! >= 0 ? clusters[p.cluster!]?.label : undefined,
+        mood: p.mood ? moodName(p.mood) : undefined,
+      });
     }
     const clusterCounts = clusters.map((_, k) => picks.filter((p) => p.cluster === k).length);
     state.lastRun = {
@@ -512,13 +711,15 @@ const run = async (reason: string) => {
       drift,
       listeningShare,
       newArtists,
+      picks: notes,
+      mood: { name: moodWord, usual: pair(moods.usual), lately: pair(moods.lately), playlist: pair(playlistMood), steered: steer ? (asked ? steer.name : moodMoved || "your last days") : undefined },
     };
     state.space = SPACE;
     delete state.remake;
     markDirty("state");
     log(
       `Picks:\n${picks
-        .map((p, i) => `  ${String(i + 1).padStart(2)}. ${(p.score! * 100).toFixed(0)}% [${p.cluster! >= 0 ? clusters[p.cluster!].label : "wildcard"}] ${p.t.artists.map((a) => a.name).join(", ")} - ${p.t.title}${swaps.has(p.t.id) ? ` (best version: ${swaps.get(p.t.id)})` : ""} {${[...p.sources].map((s) => s.split(":")[0]).filter((s, i, a) => a.indexOf(s) === i).join(",")}}`)
+        .map((p, i) => `  ${String(i + 1).padStart(2)}. ${(p.score! * 100).toFixed(0)}% [${p.cluster! >= 0 ? clusters[p.cluster!].label : "wildcard"}] ${p.t.artists.map((a) => a.name).join(", ")} - ${p.t.title}${swaps.has(p.t.id) ? ` (best version: ${swaps.get(p.t.id)})` : ""} {${[...p.sources].map((s) => s.split(":")[0]).filter((s, i, a) => a.indexOf(s) === i).join(",")}}${p.mood ? ` ${moodName(p.mood)}` : ""}: ${whys.get(p.t.id)}`)
         .join("\n")}`,
     );
     log(`Done in ${Math.round((Date.now() - t0) / 1000)}s, ${state.lastRun.requests} requests; ${newArtists}/${picks.length} picks by artists new to you`);

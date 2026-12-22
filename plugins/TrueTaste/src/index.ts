@@ -5,7 +5,7 @@ import { flush, flushLog, loadAll, markDirty, state, writeLog } from "./db";
 import { bringUpToDate, discoveryDay, isRunning, runDiscovery, setLogger, setNotifier } from "./engine";
 import { mountFeedbackButtons } from "./buttons";
 import { playingOurPlaylist, startTracking } from "./history";
-import { engagement } from "./profile";
+import { engagement, listenWeights } from "./reactions";
 import { trace, unloads } from "./index.safe";
 import { migrateLegacyData, removeLegacyModels } from "./store.native";
 
@@ -62,9 +62,20 @@ const adaptReason = () => {
   const run = state.lastRun;
   const now = Date.now();
   if (!run || now - run.at < 3 * HOUR || now - (state.lastAdaptAt ?? 0) < 4 * HOUR) return null;
-  const picks = state.events.filter((e) => e.dd && e.t > run.at);
-  const mean = picks.reduce((s, e) => s + engagement(e.ms, e.ratio), 0) / Math.max(1, picks.length);
-  if (picks.length >= 5 && mean < -0.15) return `you skipped most of today's picks (${picks.length} played)`;
+  // (a skip made while flicking through the list counts for less: see reactions.ts)
+  const sure = listenWeights();
+  let sum = 0;
+  let mass = 0;
+  let picks = 0;
+  state.events.forEach((e, i) => {
+    if (!e.dd || e.t <= run.at) return;
+    const v = engagement(e.ms, e.ratio);
+    const w = v < 0 ? sure[i] : 1;
+    sum += v * w;
+    mass += w;
+    picks++;
+  });
+  if (picks >= 5 && mass >= 3 && sum / mass < -0.15) return `you skipped most of today's picks (${picks} played)`;
   const downs = Object.values(state.feedback).filter((f) => f.v < 0 && f.at > run.at).length;
   if (downs >= 3) return `${downs} 👎 since the last playlist`;
   // Lots of fresh listening since the last playlist: worth re-reading where your taste is now

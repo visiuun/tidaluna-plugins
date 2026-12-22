@@ -2,7 +2,7 @@
 // pick up whatever theme is active.
 import type { LunaUnload } from "@luna/core";
 import { observe, StyleTag } from "@luna/lib";
-import { currentTrackId, feedbackFor, giveFeedback, onTrackChange } from "./history";
+import { currentTrackId, feedbackFor, giveFeedback, onTrackChange, whyFor } from "./history";
 
 const WRAP_CLASS = "true-taste-feedback";
 const STYLE_ID = "true-taste-feedback-style";
@@ -60,8 +60,11 @@ export const mountFeedbackButtons = (unloads: Set<LunaUnload>) => {
     down.innerHTML = thumb(true, v === -1);
     up.setAttribute("aria-pressed", String(v === 1));
     down.setAttribute("aria-pressed", String(v === -1));
-    up.title = v === 1 ? "TrueTaste: more like this (click to undo)" : "TrueTaste: more like this";
-    down.title = v === -1 ? "TrueTaste: less like this (click to undo)" : "TrueTaste: less like this (skips the song)";
+    // (on one of TrueTaste's picks, the tooltip also says why it was picked)
+    const why = whyFor(currentTrackId());
+    const picked = why ? `\nPicked for you: ${why}` : "";
+    up.title = (v === 1 ? "TrueTaste: more like this (click to undo)" : "TrueTaste: more like this") + picked;
+    down.title = (v === -1 ? "TrueTaste: less like this (click to undo)" : "TrueTaste: less like this (skips the song)") + picked;
     up.disabled = down.disabled = off;
   };
   up.addEventListener("click", (e) => {

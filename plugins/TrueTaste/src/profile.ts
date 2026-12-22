@@ -3,26 +3,15 @@
 // can't stop playing right now (days). Your saved library (years of likes, old playlists) is a separate,
 // deliberately light signal: it mostly guards against recommending what you already have.
 import { state, tracks } from "./db";
+import { engagement, listenWeights } from "./reactions";
 import type { Track } from "./types";
+
+export { engagement };
 
 const DAY = 864e5;
 const SLOW_HALF_LIFE = 180 * DAY;
 const FAST_HALF_LIFE = 14 * DAY;
 const NOW_HALF_LIFE = 2 * DAY;
-
-/**
- * What one listen says about a track, from -1 to 1, continuous in how long you stayed: bailing in the
- * first seconds is a hard no, leaving after half a minute a mild one, and past that it counts more the
- * more of the track you heard. Replays add up, so the songs you keep coming back to rise to the top,
- * and the ones you keep cutting short sink.
- */
-export const engagement = (ms: number, ratio: number) => {
-  if (ratio >= 0.85) return 1;
-  const s = ms / 1000;
-  if (s < 8) return -1;
-  if (s < 30) return -1 + ((s - 8) / 22) * 0.7;
-  return 0.1 + 0.9 * Math.min(1, Math.max(0, (ratio - 0.15) / 0.7));
-};
 
 export type Clocks = { slow: number; fast: number; now: number; lib: number };
 /** How much each clock counts. The engine shifts this towards "now" when it detects your taste moving */
@@ -114,19 +103,21 @@ export const buildProfile = (now = Date.now()): Profile => {
   };
   let evidence = 0;
 
-  // Tracked plays: the main signal, continuous in listening time
-  for (const e of state.events) {
+  // Tracked plays: the main signal, continuous in listening time. A skip made while flicking through a list, or of
+  // a song you usually hear out, counts for less (reactions.ts)
+  const sure = listenWeights();
+  state.events.forEach((e, i) => {
     known.add(e.id);
     const v = engagement(e.ms, e.ratio);
     // Skips fade faster than loves: a skip is often about the moment, not the song
     if (v > 0) listen(e.id, v, e.t);
-    else add(neg, e.id, -v * decay(now - e.t, 60 * DAY));
+    else add(neg, e.id, -v * sure[i] * decay(now - e.t, 60 * DAY));
     const p = plays.get(e.id) ?? { plays: 0, skips: 0 };
     p.plays++;
-    if (v < 0) p.skips++;
+    if (v < 0) p.skips += sure[i];
     plays.set(e.id, p);
     evidence++;
-  }
+  });
 
   // 👍 / 👎: the most explicit signal there is
   const dislikesPerArtist = new Map<string, number>();
@@ -168,6 +159,11 @@ export const buildProfile = (now = Date.now()): Profile => {
     }
     if (now - at < 90 * DAY) listen(id, 2, at);
     else add(lib, id, decay(now - at, 730 * DAY));
+  }
+  // A song you put in one of your playlists these months: kept on purpose, as good as a heart
+  for (const [id, at] of Object.entries(state.playlistAdds ?? {})) {
+    known.add(id);
+    if (now - at < 90 * DAY) listen(id, 2, at);
   }
   // Playlists count by how recently you touched them
   for (const [id, updated] of Object.entries(state.playlistTracks)) {
