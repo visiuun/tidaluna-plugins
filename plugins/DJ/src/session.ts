@@ -4,7 +4,7 @@
 import type { Analysis } from "./audio/analysis";
 import { closeAnyMixer, Mixer, type Clip, type Deck, type Loaded, type MashFit, type MashSide } from "./audio/mixer";
 import { HOOK_BEATS, hookLines, planHook, planNow, planTransition, type MashWay, type Mixing, type Move, type Plan, type Recent, type Style } from "./audio/plan";
-import { prepareSeparator, separate, separatorProgress, STEM_MARGIN, STEM_PIECE } from "./audio/stems";
+import { BAL_LAP, BAL_PARTS_MARGIN, BAL_PIECE, BAL_VOICE_MARGIN, prepareParts, prepareSeparator, separate, separatorProgress, STEM_MARGIN, STEM_PIECE, takeApart } from "./audio/stems";
 import {
   anchorFromSegment,
   anchorFromTrack,
@@ -170,9 +170,20 @@ const used = <T>(list: T[], tool: T) => {
 let status: Status = { phase: "off", talking: false };
 const listeners = new Set<(s: Status) => void>();
 export const getStatus = () => status;
-/** The singer and the rest of the playing song, percent of what they are (see VOCALS AND MUSIC in the session) */
-const balance = { vocals: 100, music: 100 };
-const balanceOn = () => balance.vocals !== 100 || balance.music !== 100;
+/**
+ * The singer and the rest of the playing song, percent of what they are, and of the rest its drums, its bass and
+ * what else there is, percent of the music's level (see VOCALS AND MUSIC in the session)
+ */
+export type BalanceName = "vocals" | "music" | "drums" | "bass" | "other";
+const balance: Record<BalanceName, number> = { vocals: 100, music: 100, drums: 100, bass: 100, other: 100 };
+/** Until when the song is taken apart although every instrument is as it is (the instrument sliders are open: one may be moved any moment) */
+let balanceWarmUntil = 0;
+const balanceWarm = () => Date.now() < balanceWarmUntil;
+/** Whether the instruments are (or may be) at levels of their own: the song is then taken apart, not just its voice taken out */
+const balanceApart = () => balance.drums !== 100 || balance.bass !== 100 || balance.other !== 100;
+/** Why a song can't be taken apart on this computer, once that has been found out (no graphics card and a 32-bit TIDAL: see stems.page.js) */
+let balanceUnable: string | undefined;
+const balanceOn = () => balance.vocals !== 100 || balance.music !== 100 || balanceApart() || balanceWarm();
 export const onStatus = (fn: (s: Status) => void) => {
   listeners.add(fn);
   return () => void listeners.delete(fn);
@@ -582,12 +593,19 @@ class Session {
     return this.mixer.setVoiceVolume(settings.voiceVolume ?? 100).catch(() => {});
   }
   // ------------------ VOCALS AND MUSIC ------------------
-  // The singer and the rest of the song at levels of their own (the two small sliders by the full screen's volume: see
-  // VOCALS AND MUSIC in mixer.page.js). The mixer says which piece of what is playing it wants the voice of next, and
-  // that one is taken out: a few pieces ahead of where the song is, for as long as either slider is off its top.
+  // The singer and the rest of the song at levels of their own (the small sliders by the full screen's volume: see
+  // VOCALS AND MUSIC in mixer.page.js), and with the arrow next to them the rest one instrument at a time: drums, bass
+  // and what else there is. The mixer says which piece of what is playing it wants parts of next, and those are taken
+  // out: a few pieces ahead of where the song is, for as long as a slider is off its top. For the singer alone that is
+  // the vocal separator's work (as in a mashup); with the instruments the whole song is taken apart by a network of
+  // its own (see stems.js), two pieces at a time. That one is kept at it for a while once the instrument sliders have
+  // been opened, whatever they say, so that the first move of one is heard at once.
   private balancing = false;
+  private balanceWarmed = false;
   applyBalance() {
-    void this.mixer.setBalance(balance.vocals / 100, balance.music / 100);
+    const m = balance.music / 100;
+    this.balanceWarmed = balanceWarm();
+    void this.mixer.setBalance({ vocals: balance.vocals / 100, drums: (m * balance.drums) / 100, bass: (m * balance.bass) / 100, other: (m * balance.other) / 100 }, this.balanceWarmed ? ["v", "d", "b"] : []);
     if (balanceOn()) void this.balanceLoop();
   }
   private async balanceLoop() {
@@ -598,8 +616,15 @@ class Session {
     let jobs = 0;
     let fails = 0;
     let told = false;
+    let toldApart = false;
+    let toldSpeed = false;
     try {
-      while (!this.stopped && !this.mixer.gone && balanceOn()) {
+      while (!this.stopped && !this.mixer.gone && (balanceOn() || this.balanceWarmed)) {
+        // (the while the instruments were kept ready for is over: the mixer is told)
+        if (this.balanceWarmed !== balanceWarm()) {
+          this.applyBalance();
+          continue;
+        }
         if (!this.mixer.running) {
           await wait(500);
           continue;
@@ -610,20 +635,50 @@ class Session {
             await wait(400);
             continue;
           }
-          const engine = await prepareSeparator();
-          if (!told) {
-            told = true;
-            log(`Vocals ${balance.vocals}%, music ${balance.music}%: the voice is taken out of what plays (${engine.backend === "webgpu" ? "on the graphics card" : "on the processor"})`);
-          }
           const job = `${tag}j${jobs++}`;
-          // (with what is around it, for the separator to hear: see STEM_MARGIN)
-          const out = await this.mixer.stemOut(job, { id: want.id }, want.from - STEM_MARGIN, want.to + STEM_MARGIN);
-          await separate(job);
-          await this.mixer.balGive(job, want.id, want.index, want.from - out.from);
+          if (want.parts.some((p) => p !== "v")) {
+            // The song taken apart: `count` pieces at once, with their laps, and beyond those what the network is given to hear what is around them
+            const engine = await prepareParts();
+            if (engine.unable) {
+              // (nothing to be done about it here: the instruments go back to where they were and their arrow goes)
+              balanceUnable = engine.unable;
+              balance.drums = balance.bass = balance.other = 100;
+              balanceWarmUntil = 0;
+              warn(`The instrument sliders can't work on this computer: ${engine.unable}`);
+              notify("DJ: the drums, bass and other sliders need the graphics card, which TIDAL only hands out when it is started with --enable-unsafe-webgpu. Vocals and music still work");
+              this.applyBalance();
+              continue;
+            }
+            if (!toldApart) {
+              toldApart = true;
+              log(`Instrument sliders (drums ${balance.drums}%, bass ${balance.bass}%, the rest ${balance.other}%): what plays is taken apart, ${engine.backend === "webgpu" ? "on the graphics card" : `${engine.threads} threads of the processor at it`}`);
+            }
+            const span = want.count * BAL_PIECE;
+            const out = await this.mixer.stemOut(job, { id: want.id }, want.from - BAL_PARTS_MARGIN, want.from + span + BAL_PARTS_MARGIN);
+            const head = want.from - out.from;
+            const pre = Math.min(BAL_LAP, head);
+            const took = await takeApart(job, head - pre, Math.min(out.samples - (head - pre), pre + span + BAL_LAP));
+            await this.mixer.balGive(job, want.id, want.index, want.count, pre, ["d", "b", "v"]);
+            if (!toldSpeed) {
+              toldSpeed = true;
+              log(`...${took.seconds.toFixed(1)} s of it in ${(took.ms / 1000).toFixed(1)} s${took.net ? ` (the network ${(took.net / 1000).toFixed(1)} s)` : ""}`);
+            }
+          } else {
+            const engine = await prepareSeparator();
+            if (!told) {
+              told = true;
+              log(`Vocals ${balance.vocals}%, music ${balance.music}%: the voice is taken out of what plays (${engine.backend === "webgpu" ? "on the graphics card" : "on the processor"})`);
+            }
+            // (one piece, with what is around it for the separator to hear)
+            const to = Math.min(want.to, want.from + BAL_PIECE);
+            const out = await this.mixer.stemOut(job, { id: want.id }, want.from - BAL_VOICE_MARGIN, to + BAL_VOICE_MARGIN);
+            await separate(job);
+            await this.mixer.balGive(job, want.id, want.index, 1, want.from - out.from, ["v"]);
+          }
           fails = 0;
         } catch (err) {
           // (a song that was unloaded meanwhile, the separator closing: tried again, more and more slowly)
-          if (++fails === 3) warn("Couldn't take the voice out of what plays (vocals and music sliders)", err);
+          if (++fails === 3) warn("Couldn't take what plays apart (the full screen's vocals, music and instrument sliders)", err);
           await wait(Math.min(15_000, 500 * 2 ** Math.min(fails, 5)));
         }
       }
@@ -3447,11 +3502,24 @@ export const skip = () => session?.skip();
 export const voiceLevel = () => session?.voiceLevel() ?? 0;
 /** The voice volume setting changed */
 export const applyVoiceVolume = () => void session?.applyVoiceVolume();
-/** How loud the singer and the rest of the playing song are, percent (the full screen's two small sliders). Back at 100 with every start of TIDAL */
+/**
+ * How loud the singer and the rest of the playing song are, percent, and of the rest its drums, its bass and what
+ * else there is (the full screen's small sliders). Back at 100 with every start of TIDAL
+ */
 export const getBalance = () => ({ ...balance });
-export const setBalance = (part: "vocals" | "music", percent: number) => {
+export const setBalance = (part: BalanceName, percent: number) => {
+  if (balanceUnable && part !== "vocals" && part !== "music") return;
   balance[part] = Math.max(0, Math.min(100, Math.round(percent)));
   session?.applyBalance();
+};
+/** The instrument sliders are open and under the mouse: the playing song is taken apart from now, so that they answer at once */
+/** False once it is known that a song can't be taken apart on this computer (the vocals and the music still can) */
+export const balanceInstruments = () => !balanceUnable;
+export const warmBalance = () => {
+  if (balanceUnable) return;
+  const was = balanceWarm();
+  balanceWarmUntil = Date.now() + 45_000;
+  if (!was) session?.applyBalance();
 };
 /** What the full-screen view shows (see stage.ts): nothing while the DJ is off */
 export const getStage = () => (session && !session.stopped ? session.stage() : undefined);

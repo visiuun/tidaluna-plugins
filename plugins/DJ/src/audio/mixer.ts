@@ -133,6 +133,8 @@ const NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const JINGLE_SURE = 0.03;
 let nextDeck = 0;
 /** A deck in the mixer, with a local copy of its timeline */
+/** A part of a song that is taken out of it for the full screen's sliders: its voice, drums or bass */
+export type BalPart = "v" | "d" | "b";
 export class Deck {
   readonly ref: string;
   map: MapPoint[] = [];
@@ -375,17 +377,20 @@ export class Mixer {
   stemDrop(name: string) {
     return this.call("stemDrop", { name }).catch(() => {});
   }
-  /** How loud a song's singer and the rest of it are, 0-1 (1 and 1: as it is). See VOCALS AND MUSIC in mixer.page.js */
-  setBalance(vocals: number, music: number) {
-    return this.call("setBalance", { vocals, music }).catch(() => {});
+  /**
+   * How loud a song's singer, drums, bass and the rest of it are, 0-1 (all 1: as it is), and which parts ("v" voice,
+   * "d" drums, "b" bass) are kept ready whatever the levels. See VOCALS AND MUSIC in mixer.page.js
+   */
+  setBalance(levels: { vocals: number; drums: number; bass: number; other: number }, warm: BalPart[] = []) {
+    return this.call("setBalance", { ...levels, warm }).catch(() => {});
   }
-  /** The piece of a playing song whose voice is wanted next for that (samples from..to of track `id`), if any */
+  /** The piece of a playing song of which parts are wanted next for that (samples from..to of track `id`: `count` pieces), if any */
   balWant() {
-    return this.call<{ want: { id: string; index: number; from: number; to: number } | null }>("balWant");
+    return this.call<{ want: { id: string; index: number; from: number; to: number; parts: BalPart[]; count: number } | null }>("balWant");
   }
-  /** Picks up that piece's voice: of what was handed over under `job`, what comes after its first `skip` samples */
-  balGive(job: string, id: string, index: number, skip: number) {
-    return this.call("balGive", { job, id, index, skip });
+  /** Picks up parts of `count` pieces from piece `index` on: each is under `job`.<part>, the first piece starting `skip` samples in */
+  balGive(job: string, id: string, index: number, count: number, skip: number, parts: BalPart[]) {
+    return this.call("balGive", { job, id, index, count, skip, parts });
   }
   /** How the pieces of a mashup under way have been arriving */
   feedState() {

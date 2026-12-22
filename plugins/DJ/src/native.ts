@@ -29,6 +29,8 @@ export const clearSongCache = gated(mixer.clearSongCache);
 
 export const stemsReady = gated(stems.stemsReady);
 export const stemsSeparate = gated(stems.stemsSeparate);
+export const stemsPartsReady = gated(stems.stemsPartsReady);
+export const stemsTakeApart = gated(stems.stemsTakeApart);
 export const stemsProgress = gated(stems.stemsProgress);
 export const stemsClose = gated(stems.stemsClose);
 

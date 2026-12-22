@@ -703,11 +703,12 @@ registerProcessor("dj-limiter", Limiter);
       } catch {}
     }
     if (deck.bal)
-      for (const s of deck.bal.sources) {
-        try {
-          s.stop(when + 0.03);
-        } catch {}
-      }
+      for (const p of deck.bal.all)
+        for (const part of Object.values(p.stems)) {
+          try {
+            part.src.stop(when + 0.03);
+          } catch {}
+        }
     deck.stopAt = Math.min(deck.stopAt, when);
   };
   const fadeOutAt = (deck, when, fade) => {
@@ -1418,40 +1419,56 @@ registerProcessor("dj-limiter", Limiter);
   const stemDrop = ({ name }) => (stemSets.delete(name), {});
 
   // ------------------ VOCALS AND MUSIC ------------------
-  // A song's singer and the rest of it, each at a level of its own (the two small sliders by the full screen's
-  // volume). The song goes on playing whole, as it always does. Where its voice has been taken out (a piece at a
-  // time, ahead of where it plays: see balWant), the whole is brought to the music's level and the voice is added
-  // by the difference, sample on sample: whole × m + voice × (v − m) is voice × v + the rest × m. Where a piece isn't
-  // there in time, that stretch plays as it is. With both at 1 nothing here is in the sound's way: the deck's way in
-  // is a gain of exactly one.
-  //   deck.bal: { c: 1 where a piece is in place and 0 elsewhere (a few milliseconds from one to the other),
-  //     km: c × (m − 1), onto the whole's gain; kv: c × (v − m), the voice's gain; voice: what the pieces play into;
-  //     placed: index → { start, end } (frames of the output); sources }
-  const BAL_SEG = 254976 - 2 * 3072; // (a piece: see STEM_PIECE in stems.ts)
+  // A song's singer, drums, bass and the rest of it, each at a level of its own (the sliders by the full screen's
+  // volume). The song goes on playing whole, as it always does. Where parts of it have been taken out (a piece at a
+  // time, ahead of where it plays: see balWant), the whole is brought to the level of the rest and each part is added
+  // by its difference from that, sample on sample: whole × o + voice × (v − o) + drums × (d − o) + bass × (b − o) is
+  // voice × v + drums × d + bass × b + the rest × o. Where a piece isn't there in time, that stretch plays as it is;
+  // where only some of its parts are, those are at their levels and what is still in the whole waits at the level of
+  // the loudest of it (see balGains). With all at 1 nothing here is in the sound's way: the deck's way in is a gain
+  // of exactly one.
+  //
+  // A piece is BAL_SEG samples of the track (the same for every part), kept with BAL_LAP more at either end: it comes
+  // in and goes out over those, as its neighbours go out and come in, so that two pieces' different guesses at the
+  // same sound never meet edge to edge.
+  //   deck.bal: { at: index → piece (of the deck's playing now), all: every piece still to be heard }
+  //   piece: { win: a gain, 0 → 1 → 0 over the piece (`w`: its course, [seconds, level] points); end: when it is over;
+  //     stems: part → { src, k: a gain (the part's difference from the level of the whole), at: when it starts } }
+  //   The whole's level is 1 + the sum over the pieces of win × (their level for the whole − 1): see balSchedule.
+  const BAL_SEG = 221184; // (see Stems.PIECE in stems.js)
+  const BAL_LAP = 1024;
   const BAL_AHEAD = 4;
-  const BAL_KEPT = 24;
+  const BAL_KEPT = 16;
   const BAL_EDGE = 0.008;
-  const balance = { v: 1, m: 1 };
-  const balCache = new Map(); // `${track}:${index}` → the voice of that piece of it
+  const BAL_STEMS = ["v", "d", "b"];
+  // (warm: the parts that are kept ready although nothing is done with them yet, so that a slider is heard at once)
+  const balance = { v: 1, d: 1, b: 1, o: 1, warm: [] };
+  const balCache = new Map(); // `${track}:${index}` → { v, d, b: { buf, pre (samples of it before the piece starts) } }
   let balTimer = 0;
-  const balOn = () => balance.v !== 1 || balance.m !== 1;
-  const balOf = (deck) => {
-    if (deck.bal) return deck.bal;
-    const c = ctx.createConstantSource();
-    c.offset.value = 0;
-    const km = ctx.createGain();
-    km.gain.value = balance.m - 1;
-    const kv = ctx.createGain();
-    kv.gain.value = balance.v - balance.m;
-    const voice = ctx.createGain();
-    voice.gain.value = 0;
-    c.connect(km).connect(deck.in.gain);
-    c.connect(kv).connect(voice.gain);
-    voice.connect(deck.low);
-    c.start();
-    deck.bal = { c, km, kv, voice, placed: new Map(), sources: [] };
-    return deck.bal;
+  /** The parts that have to be taken out for the levels as they are */
+  const balNeeded = () => {
+    const need = BAL_STEMS.filter((s) => balance[s] !== balance.o);
+    // (all four at one level that isn't the top: the voice is taken out all the same, and the levels follow)
+    if (!need.length && balance.o !== 1) need.push("v");
+    for (const s of balance.warm) if (!need.includes(s)) need.push(s);
+    return need;
   };
+  const balOn = () => balNeeded().length > 0;
+  /**
+   * The levels for a piece of which the parts `has` are in place: `r` for the whole, `k` for each of those parts on
+   * top of it. With every part that is wanted there, the whole is at the level of the rest. While one is still
+   * missing it is in the whole, with the rest: the whole then stays as loud as the loudest of what is in it, and
+   * nothing goes quiet that isn't meant to.
+   */
+  const balGains = (has) => {
+    const o = balance.o;
+    let r = o;
+    for (const s of BAL_STEMS) if (balance[s] !== o && !has.includes(s)) r = Math.max(r, balance[s]);
+    const k = {};
+    for (const s of has) k[s] = balance[s] - r;
+    return { r, k };
+  };
+  const balOf = (deck) => (deck.bal ||= { at: new Map(), all: [] });
   const balHold = (param, T) => {
     if (param.cancelAndHoldAtTime) param.cancelAndHoldAtTime(T);
     else {
@@ -1460,70 +1477,133 @@ registerProcessor("dj-limiter", Limiter);
       param.setValueAtTime(v, T);
     }
   };
-  /** Where the deck's pieces are in place, from now on: `c` is 1 over each unbroken run of them */
-  const balCover = (deck) => {
+  /** A course ([seconds, level] points, in order) at time t */
+  const balAt = (w, t) => {
+    if (t <= w[0][0]) return w[0][1];
+    for (let i = 1; i < w.length; i++) {
+      if (t <= w[i][0]) {
+        const [t0, v0] = w[i - 1];
+        const [t1, v1] = w[i];
+        return t1 > t0 ? v0 + ((v1 - v0) * (t - t0)) / (t1 - t0) : v1;
+      }
+    }
+    return w[w.length - 1][1];
+  };
+  /**
+   * Sets the deck's levels from T0 on, for the pieces and parts that are in place and the levels as they are: each
+   * part's own, and the whole's. A part that starts in the middle of its piece (it came late) changes the piece's
+   * levels from the moment it starts; every change takes BAL_EDGE, the whole and the parts together.
+   */
+  const balSchedule = (deck, T0 = ctx.currentTime) => {
     const bal = deck.bal;
     if (!bal) return;
-    const sr = ctx.sampleRate;
-    const now = ctx.currentTime;
-    const R = BAL_EDGE;
-    const o = bal.c.offset;
-    const runs = [];
-    for (const p of [...bal.placed.values()].filter((p) => p.played && p.end / sr > now).sort((x, y) => x.start - y.start)) {
-      const last = runs[runs.length - 1];
-      if (last && p.start <= last.end + 1) last.end = Math.max(last.end, p.end);
-      else runs.push({ start: p.start, end: p.end });
-    }
-    balHold(o, now);
-    const inOne = runs.length && runs[0].start / sr <= now + R;
-    // (one that is over within a moment is left to end: there is no room to come up in first)
-    const ending = inOne && runs[0].end / sr <= now + 3 * R;
-    if (ending) o.linearRampToValueAtTime(0, runs[0].end / sr);
-    else o.linearRampToValueAtTime(inOne ? 1 : 0, now + R);
-    for (let k = ending ? 1 : 0; k < runs.length; k++) {
-      const from = runs[k].start / sr;
-      const to = runs[k].end / sr;
-      if (k > 0 || !inOne) {
-        o.setValueAtTime(0, from);
-        o.linearRampToValueAtTime(1, from + R);
+    const E = BAL_EDGE;
+    const pieces = bal.all.filter((p) => p.end > T0);
+    const times = new Set();
+    for (const p of pieces) {
+      const names = Object.keys(p.stems);
+      // (a part that is there from the piece's start, or was before T0, is simply there)
+      const there = (s, t) => p.stems[s].at <= Math.max(t, p.w[0][0]) + 1e-4;
+      const later = [...new Set(names.map((s) => p.stems[s].at).filter((at) => at > T0 && at > p.w[0][0] + 1e-4))].sort((a, b) => a - b);
+      p.epochs = [{ t: -Infinity, ...balGains(names.filter((s) => there(s, T0))) }, ...later.map((t) => ({ t, ...balGains(names.filter((s) => there(s, t))) }))];
+      for (const s of names) {
+        const g = p.stems[s].k.gain;
+        let cur = p.epochs[0].k[s] ?? 0;
+        balHold(g, T0);
+        g.linearRampToValueAtTime(cur, T0 + E);
+        for (const e of p.epochs.slice(1)) {
+          const v = e.k[s] ?? 0;
+          if (v === cur) continue;
+          g.setValueAtTime(cur, e.t);
+          g.linearRampToValueAtTime(v, e.t + E);
+          cur = v;
+        }
       }
-      o.setValueAtTime(1, to - R);
-      o.linearRampToValueAtTime(0, to);
+      for (const [t] of p.w) times.add(t);
+      for (const e of p.epochs.slice(1)) times.add(e.t).add(e.t + E);
     }
+    const rOf = (p, t) => {
+      let j = 0;
+      while (j + 1 < p.epochs.length && p.epochs[j + 1].t <= t) j++;
+      const e = p.epochs[j];
+      return j > 0 && t < e.t + E ? p.epochs[j - 1].r + ((e.r - p.epochs[j - 1].r) * (t - e.t)) / E : e.r;
+    };
+    const whole = (t) => {
+      let x = 1;
+      for (const p of pieces) x += balAt(p.w, t) * (rOf(p, t) - 1);
+      return x;
+    };
+    const g = deck.in.gain;
+    balHold(g, T0);
+    g.linearRampToValueAtTime(whole(T0 + E), T0 + E);
+    for (const t of [...times].filter((t) => t > T0 + E).sort((a, b) => a - b)) g.linearRampToValueAtTime(whole(t), t);
   };
-  /** The voice of piece `index` goes onto the deck, on the sample; `zero`: the frame the track's first sample falls on, `first`: the soonest frame anything can start on */
-  const balPlace = (deck, index, voc, zero, first) => {
+  /**
+   * Part `s` of piece `index` goes onto the deck, on the sample. `zero`: the frame the track's first sample falls on,
+   * `first`: the soonest frame anything can start on. Whether it did (not where the piece is all but over)
+   */
+  const balPlace = (deck, index, s, part, zero, first) => {
     const sr = ctx.sampleRate;
     const bal = balOf(deck);
-    let frame = zero + index * BAL_SEG;
-    let offset = 0;
-    if (frame < first) {
-      offset = first - frame;
-      frame = first;
+    const f0 = zero + index * BAL_SEG;
+    // (where the piece ends by its own length: the last one of a track is shorter)
+    const f1 = f0 + Math.min(BAL_SEG, part.buf.length - part.pre);
+    let p = bal.at.get(index);
+    if (!p) {
+      const up = Math.max(f0 - BAL_LAP, first);
+      if (f1 - up < 0.05 * sr) return false;
+      const win = ctx.createGain();
+      win.gain.value = 0;
+      win.connect(deck.low);
+      const w = [[up / sr, 0], [(up + 2 * BAL_LAP) / sr, 1], [(f1 - BAL_LAP) / sr, 1], [(f1 + BAL_LAP) / sr, 0]]; // prettier-ignore
+      win.gain.setValueAtTime(0, w[0][0]);
+      win.gain.linearRampToValueAtTime(1, w[1][0]);
+      win.gain.setValueAtTime(1, w[2][0]);
+      win.gain.linearRampToValueAtTime(0, w[3][0]);
+      p = { index, win, w, end: w[3][0], stems: {}, epochs: [] };
+      bal.at.set(index, p);
+      bal.all.push(p);
     }
-    const end = zero + index * BAL_SEG + voc.length;
-    const played = end - frame >= 0.05 * sr;
-    bal.placed.set(index, { start: frame, end, played });
-    if (!played) return;
-    const s = ctx.createBufferSource();
-    s.buffer = voc;
-    s.connect(bal.voice);
-    s.start(frame / sr, offset / sr);
-    if (deck.stopAt < Infinity) {
+    if (p.stems[s]) return true;
+    const begin = f0 - part.pre;
+    const frame = Math.max(begin, first);
+    if (f1 - frame < 0.05 * sr) return false;
+    const k = ctx.createGain();
+    k.gain.value = 0;
+    k.connect(p.win);
+    const src = ctx.createBufferSource();
+    src.buffer = part.buf;
+    src.connect(k);
+    src.start(frame / sr, (frame - begin) / sr);
+    const until = Math.min(p.end, deck.stopAt < Infinity ? deck.stopAt + 0.03 : Infinity);
+    if (until < Infinity) {
       try {
-        s.stop(deck.stopAt + 0.03);
+        src.stop(until + 0.01);
       } catch {}
     }
-    bal.sources.push(s);
-    s.onended = () => {
-      const i = bal.sources.indexOf(s);
-      if (i >= 0) bal.sources.splice(i, 1);
+    p.stems[s] = { src, k, at: frame / sr };
+    src.onended = () => {
       try {
-        s.disconnect();
-        s.buffer = null;
+        src.disconnect();
+        src.buffer = null;
+        k.disconnect();
       } catch {}
     };
-    balCover(deck);
+    return true;
+  };
+  /** Lets go of the pieces that have been heard */
+  const balSweep = (deck) => {
+    const bal = deck.bal;
+    if (!bal) return;
+    const now = ctx.currentTime;
+    bal.all = bal.all.filter((p) => {
+      if (p.end > now - 0.5) return true;
+      if (bal.at.get(p.index) === p) bal.at.delete(p.index);
+      try {
+        p.win.disconnect();
+      } catch {}
+      return false;
+    });
   };
   /** From T the deck plays as it is, for good (what is done with it from there isn't the song playing through: a brake, a roll, a mashup) */
   const balEnd = (deck, T) => {
@@ -1531,14 +1611,21 @@ registerProcessor("dj-limiter", Limiter);
     const bal = deck.bal;
     if (!bal) return;
     T = Math.max(T, ctx.currentTime);
-    balHold(bal.c.offset, T);
-    bal.c.offset.linearRampToValueAtTime(0, T + BAL_EDGE);
-    for (const s of bal.sources) {
-      try {
-        s.stop(T + BAL_EDGE + 0.002);
-      } catch {}
+    for (const p of bal.all) {
+      if (p.end <= T) continue;
+      const v = balAt(p.w, T);
+      p.w = [...p.w.filter(([t]) => t < T), [T, v], [T + BAL_EDGE, 0]];
+      p.end = T + BAL_EDGE;
+      balHold(p.win.gain, T);
+      p.win.gain.linearRampToValueAtTime(0, p.end);
+      for (const s of Object.values(p.stems)) {
+        try {
+          s.src.stop(p.end + 0.002);
+        } catch {}
+      }
     }
-    bal.placed.clear();
+    bal.at.clear();
+    balSchedule(deck);
   };
   /** The deck starts playing from somewhere (again) */
   const balReset = (deck) => {
@@ -1549,71 +1636,77 @@ registerProcessor("dj-limiter", Limiter);
     const bal = deck.bal;
     if (!bal) return;
     deck.bal = null;
-    for (const s of bal.sources) {
+    for (const p of bal.all) {
+      for (const s of Object.values(p.stems)) {
+        try {
+          s.src.stop();
+        } catch {}
+        try {
+          s.src.disconnect();
+          s.src.buffer = null;
+          s.k.disconnect();
+        } catch {}
+      }
       try {
-        s.stop();
-      } catch {}
-      s.disconnect();
-      s.buffer = null;
-    }
-    try {
-      bal.c.stop();
-    } catch {}
-    for (const n of [bal.c, bal.km, bal.kv, bal.voice]) {
-      try {
-        n.disconnect();
+        p.win.disconnect();
       } catch {}
     }
   };
   /**
-   * Puts the pieces that are there onto the decks that play, and returns the first one that isn't: the next few
-   * of every deck that is playing its own track through (or is about to), in the order they are heard. Not during a
-   * mashup, which is made of the two songs' voices already.
+   * Puts the parts that are there onto the decks that play, and returns the first piece of which one is missing: the
+   * next few of every deck that is playing its own track through (or is about to), in the order they are heard. Not
+   * during a mashup, which is made of the two songs' voices already.
    */
   const balTick = () => {
     if (!balOn() || liveMash) return null;
     const sr = ctx.sampleRate;
     const now = ctx.currentTime;
+    const need = balNeeded();
     let want = null;
     for (const deck of decks.values()) {
+      balSweep(deck);
       if (!deck.buffer || deck.balOver || deck.stopAt <= now + 0.2) continue;
       const last = deck.map[deck.map.length - 1];
       if (!last || last.rate !== 1) continue;
       const zero = Math.round(last.t * sr) - Math.round(last.pos * sr);
       const first = Math.max(Math.round((now + 0.08) * sr), Math.round(last.t * sr));
       const i0 = Math.max(0, Math.floor((first - zero) / BAL_SEG));
+      // (the separator wants a second of sound at least)
+      const exists = (i) => i * BAL_SEG + sr <= deck.buffer.length;
+      let placed = false;
       for (let i = i0; i < i0 + BAL_AHEAD; i++) {
         const from = i * BAL_SEG;
-        // (the separator wants a second of sound at least)
-        if (from + sr > deck.buffer.length) break;
+        if (!exists(i)) break;
         const at = (zero + from) / sr;
         if (at >= deck.stopAt) break;
-        if (deck.bal && deck.bal.placed.has(i)) continue;
-        const voc = balCache.get(deck.trackId + ":" + i);
-        if (voc) {
-          balPlace(deck, i, voc, zero, first);
-          continue;
+        const have = balCache.get(deck.trackId + ":" + i) || {};
+        const on = deck.bal && deck.bal.at.get(i);
+        for (const s of BAL_STEMS) if (have[s] && !(on && on.stems[s]) && balPlace(deck, i, s, have[s], zero, first)) placed = true;
+        const parts = need.filter((s) => !have[s]);
+        if (parts.length) {
+          // (the piece after it is asked for with it, where there is one that isn't there yet either: see `count` in balGive)
+          const next = balCache.get(deck.trackId + ":" + (i + 1)) || {};
+          const count = exists(i + 1) && parts.every((s) => !next[s]) ? 2 : 1;
+          if (!want || at < want.at) want = { id: deck.trackId, index: i, from, to: Math.min(deck.buffer.length, from + count * BAL_SEG), at, parts, count };
+          break;
         }
-        if (!want || at < want.at) want = { id: deck.trackId, index: i, from, to: Math.min(deck.buffer.length, from + BAL_SEG), at };
-        break;
       }
-      // (what has been heard is let go of)
-      if (deck.bal) for (const [i, p] of deck.bal.placed) if (p.end / sr < now - 0.5) deck.bal.placed.delete(i);
+      if (placed) balSchedule(deck);
     }
     return want;
   };
-  /** How loud the singer and the rest of the song are (1: as they are). Heard at once where the pieces are in place */
-  const setBalance = ({ vocals, music }) => {
-    balance.v = Math.max(0, Math.min(1, Number(vocals)));
-    balance.m = Math.max(0, Math.min(1, Number(music)));
-    if (!(balance.v >= 0)) balance.v = 1;
-    if (!(balance.m >= 0)) balance.m = 1;
-    const now = ctx.currentTime;
-    for (const deck of decks.values()) {
-      if (!deck.bal) continue;
-      deck.bal.km.gain.setTargetAtTime(balance.m - 1, now, 0.02);
-      deck.bal.kv.gain.setTargetAtTime(balance.v - balance.m, now, 0.02);
-    }
+  /**
+   * How loud the singer, the drums, the bass and the rest of the song are (1: as they are), and which parts are to be
+   * kept ready (`warm`) whatever the levels. Heard at once where the pieces are in place.
+   */
+  const setBalance = ({ vocals = 1, drums = 1, bass = 1, other = 1, warm = [] }) => {
+    const level = (x) => (Number(x) >= 0 ? Math.min(1, Number(x)) : 1);
+    balance.v = level(vocals);
+    balance.d = level(drums);
+    balance.b = level(bass);
+    balance.o = level(other);
+    balance.warm = BAL_STEMS.filter((s) => warm.includes(s));
+    for (const deck of decks.values()) balSchedule(deck);
     if (balOn() && !balTimer) balTimer = setInterval(balTick, 300);
     if (!balOn() && balTimer) {
       clearInterval(balTimer);
@@ -1621,24 +1714,42 @@ registerProcessor("dj-limiter", Limiter);
     }
     return {};
   };
-  /** The piece that is wanted next (see balTick), if any: { id, index, from, to (samples of the track) } */
+  /**
+   * The piece that is wanted next (see balTick), if any: { id, index, from, to (samples of the track), parts (the
+   * ones missing: "v" voice, "d" drums, "b" bass), count (pieces asked for at once: 1, or 2 with the one after it) }
+   */
   const balWant = () => ({ want: balTick() });
   /**
-   * Picks up the voice of piece `index` of track `id`: what was handed over started at sample `from` of the
-   * track, and the first `skip` samples of it were only there for the separator to hear what is around the piece
+   * Picks up parts of `count` pieces of track `id` from piece `index` on: each part is under `job`.<part>, and in
+   * what is there the first of the pieces starts `skip` samples in (what comes before it, and after the last, is the
+   * pieces' laps, and beyond those what the separator was given to hear what is around them)
    */
-  const balGive = async ({ job, id, index, skip = 0 }) => {
-    const res = await fetch("/blob/" + job + ".v");
-    if (!res.ok) throw new Error("the separated voice didn't arrive");
-    const v = new Int16Array(await res.arrayBuffer());
-    const n = Math.min(BAL_SEG, (v.length >> 1) - skip);
-    if (n <= 0) throw new Error("no voice in what came back");
-    const voc = ctx.createBuffer(2, n, ctx.sampleRate);
-    for (let c = 0; c < 2; c++) {
-      const out = voc.getChannelData(c);
-      for (let i = 0; i < n; i++) out[i] = v[2 * (skip + i) + c] / 32768;
+  const balGive = async ({ job, id, index, count = 1, skip = 0, parts = ["v"] }) => {
+    for (const s of parts) {
+      if (!BAL_STEMS.includes(s)) continue;
+      const res = await fetch("/blob/" + job + "." + s);
+      if (!res.ok) throw new Error("a separated part didn't arrive");
+      const x = new Int16Array(await res.arrayBuffer());
+      const total = x.length >> 1;
+      for (let j = 0; j < count; j++) {
+        const start = skip + j * BAL_SEG;
+        const pre = Math.min(BAL_LAP, start);
+        const n = Math.min(total, start + BAL_SEG + BAL_LAP) - (start - pre);
+        if (n - pre <= 0) break;
+        const key = id + ":" + (index + j);
+        const entry = balCache.get(key) || {};
+        // (a voice that is there already stays: the vocal separator's is the better one)
+        if (entry[s]) continue;
+        const buf = ctx.createBuffer(2, n, ctx.sampleRate);
+        for (let c = 0; c < 2; c++) {
+          const out = buf.getChannelData(c);
+          for (let i = 0, a = 2 * (start - pre) + c; i < n; i++, a += 2) out[i] = x[a] / 32768;
+        }
+        entry[s] = { buf, pre };
+        balCache.delete(key);
+        balCache.set(key, entry);
+      }
     }
-    balCache.set(id + ":" + index, voc);
     while (balCache.size > BAL_KEPT) balCache.delete(balCache.keys().next().value);
     balTick();
     return {};

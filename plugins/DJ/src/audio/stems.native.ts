@@ -5,7 +5,9 @@
 // it takes nothing with it. The page is closed when it has been idle for a while.
 //
 // The network (30 MB) and the runtime it runs on (onnxruntime-web, 11 MB) are downloaded once, kept in
-// the DJ's data folder, and have to match the checksums below.
+// the DJ's data folder, and have to match the checksums below. So is the network that takes a song apart
+// into drums, bass, voice and the rest for the full screen's instrument sliders (43 MB), the first time those are used,
+// and where there is a graphics card the newer runtime that network is fast on (29 MB).
 import { createHash } from "crypto";
 import { createReadStream, createWriteStream } from "fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "fs/promises";
@@ -34,6 +36,7 @@ const HOST = "dj-stems.invalid";
 const PAGE_URL = `https://${HOST}/`;
 const PARTITION = "visiuun-dj-stems"; // not "persist:", the files are kept by this module
 const ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+const ORT_NEW = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
 /** Everything the page may load, by the name it asks for it under: where it comes from and what it must be */
 const FILES: Record<string, { url: string; sha256: string; type: string }> = {
   "ort.wasm.min.mjs": { url: `${ORT}ort.wasm.min.mjs`, sha256: "f53ed4792e758e7232f779d479eb8931b97ff3ab2e3b9a33ee00d1251ffdaad6", type: "text/javascript" },
@@ -44,16 +47,29 @@ const FILES: Record<string, { url: string; sha256: string; type: string }> = {
   "ort.webgpu.min.mjs": { url: `${ORT}ort.webgpu.min.mjs`, sha256: "e1a0817ac08d5a6ade7f229754c2aecd444bff0bd22c259ca148a04b9f9e9f65", type: "text/javascript" },
   "ort-wasm-simd-threaded.jsep.mjs": { url: `${ORT}ort-wasm-simd-threaded.jsep.mjs`, sha256: "2fb14505d39926e4c544de8c57fe59a2f2bc74caba6f71890be9afecc5046758", type: "text/javascript" },
   "ort-wasm-simd-threaded.jsep.wasm": { url: `${ORT}ort-wasm-simd-threaded.jsep.wasm`, sha256: "185b0861a6cd6cbdfb057289338090436483cc59e10a7bc83bd167b15531a51b", type: "application/wasm" },
+  // A newer runtime for the graphics card, for the network that takes a song apart only (parts.onnx below): it is
+  // eight times faster at that one than the runtime above, which the voice stays on (it is what mashups were tuned with)
+  "ort31.webgpu.min.mjs": { url: `${ORT_NEW}ort.webgpu.min.mjs`, sha256: "329cd956772397a1aedd668e911195d39afefb182f6fc14aafa4f08ac8d8f379", type: "text/javascript" },
+  "ort-wasm-simd-threaded.asyncify.mjs": { url: `${ORT_NEW}ort-wasm-simd-threaded.asyncify.mjs`, sha256: "59cf781530e1a16df2a291d78798e3ec1152467edaec402d6f9599d85047c302", type: "text/javascript" },
+  "ort-wasm-simd-threaded.asyncify.wasm": { url: `${ORT_NEW}ort-wasm-simd-threaded.asyncify.wasm`, sha256: "ca319e9539cd0f1e291cf56074760121eaf39650f5dbf84b6e52c07f4b2944ec", type: "application/wasm" },
   // UVR5's "MDX-Net 1 (9.7)" vocal model, from the project's own model repository
   "model.onnx": {
     url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR_MDXNET_1_9703.onnx",
     sha256: "229ad3bb96a037e89d8ed86732d6d3675856e6a07c3e3f02896eac01ec7ee4be",
     type: "application/octet-stream",
   },
+  // SCNet (starrytong/SCNet, MIT: drums, bass, the rest and voice in one go), its MUSDB18-HQ weights as an ONNX file
+  // this runtime can run (elicwhite/scnet-browser-onnx, at the commit named)
+  "parts.onnx": {
+    url: "https://huggingface.co/elicwhite/scnet-browser-onnx/resolve/3402761519775515d44f7eaa35e39333d55298e5/scnet_base.onnx",
+    sha256: "29137273515c3f10dc69e22a84a63bfc09b71abdf27cf801da463e0644870ade",
+    type: "application/octet-stream",
+  },
 };
-// (GitHub hands a release file over to its storage hosts)
+// (GitHub hands a release file over to its storage hosts, and so does Hugging Face)
 const isAllowed = (url: URL, redirected = false) =>
-  url.protocol === "https:" && (["cdn.jsdelivr.net", "github.com"].includes(url.hostname) || (redirected && /(^|\.)githubusercontent\.com$/.test(url.hostname)));
+  url.protocol === "https:" &&
+  (["cdn.jsdelivr.net", "github.com", "huggingface.co"].includes(url.hostname) || (redirected && /(^|\.)(githubusercontent\.com|hf\.co|huggingface\.co)$/.test(url.hostname)));
 const IDLE_MS = 3 * 60_000;
 const JOB_TIMEOUT_MS = 4 * 60_000;
 
@@ -298,6 +314,16 @@ export const stemsReady = (pageSource: string) => inPage<{ threads: number; ms: 
 /** Takes the voice out of the sound left under `job` (see blobRoute); the voice is left under `${job}.v` */
 export const stemsSeparate = (pageSource: string, job: string) =>
   inPage<{ ms: number; seconds: number; threads: number }>(pageSource, `window.__stems.separate(${JSON.stringify(String(job).replace(/[^\w.-]/g, ""))})`, "Separating the vocals");
+
+/** Gets the network that takes a song apart ready (downloaded the first time: 43 MB, and 29 MB of runtime where there is a graphics card) */
+export const stemsPartsReady = (pageSource: string) => inPage<{ threads: number; ms: number; backend?: string; /** why it can't be done on this computer, where it can't */ unable?: string }>(pageSource, "window.__stems.partsReady()", "Loading the network that takes a song apart");
+
+/**
+ * Takes the sound left under `job` apart: of it, `keep` samples from sample `lead` on are answered for, their drums
+ * left under `${job}.d`, their bass under `${job}.b` and their voice under `${job}.v`
+ */
+export const stemsTakeApart = (pageSource: string, job: string, lead: number, keep: number) =>
+  inPage<{ ms: number; seconds: number; threads: number; net?: number; backend?: string }>(pageSource, `window.__stems.takeApart(${JSON.stringify(String(job).replace(/[^\w.-]/g, ""))}, ${Math.round(Number(lead)) || 0}, ${Math.round(Number(keep)) || 0})`, "Taking the song apart");
 
 /** How far along it is: downloading its files (0-100), or through the piece it is working on (0-1) */
 export const stemsProgress = async () => {
