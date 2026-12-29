@@ -24,12 +24,16 @@ const css = `
   @keyframes ${ROOT}-spin { to { --spin: 360deg; } }
   [data-dj="off"] .${ROOT}-orb { opacity: .72; filter: saturate(.75); }
   [data-dj="off"] .${ROOT}-btn:hover .${ROOT}-orb { opacity: 1; filter: none; }
-  [data-dj="starting"] .${ROOT}-orb, [data-dj="busy"] .${ROOT}-orb { animation: ${ROOT}-spin 1.1s linear infinite; }
-  [data-dj="playing"] .${ROOT}-orb { animation: ${ROOT}-spin 9s linear infinite; }
-  [data-dj="follow"] .${ROOT}-orb { animation: ${ROOT}-spin 16s linear infinite; }
+  /* (All of these move in small steps, ten to twenty a second, not on every frame. This turns for as long as the DJ
+     plays, hours of it, and one thing moving anywhere has the browser put TIDAL's whole window together again: on a
+     laptop with a fast screen that was its graphics busy 120 times a second for a ring of 26 pixels. In steps of a
+     few degrees it looks the same: less than a pixel at the rim. While the DJ simply plays it isn't an animation at
+     all but a turn ten times a second, see turning: an animation has the page's styles gone over on every frame, seen
+     to move or not) */
+  [data-dj="starting"] .${ROOT}-orb, [data-dj="busy"] .${ROOT}-orb { animation: ${ROOT}-spin 1.1s steps(22) infinite; }
   [data-dj="follow"] .${ROOT}-orb span { font-size: 7.5px; letter-spacing: .2px; }
   [data-dj="follow"].${ROOT}-card .${ROOT}-orb span { font-size: 12px; }
-  [data-dj="talking"] .${ROOT}-orb { animation: ${ROOT}-spin 3s linear infinite; }
+  [data-dj="talking"] .${ROOT}-orb { animation: ${ROOT}-spin 3s steps(60) infinite; }
   [data-dj="playing"] .${ROOT}-orb::after, [data-dj="talking"] .${ROOT}-orb::after, [data-dj="busy"] .${ROOT}-orb::after { opacity: .5; }
   [data-dj="talking"] .${ROOT}-orb::after { opacity: calc(.45 + var(--lvl) * .5); }
   .${ROOT}-btn:active .${ROOT}-orb { transform: scale(.9); }
@@ -46,21 +50,21 @@ const css = `
     -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.4px), #000 calc(100% - 1.8px)), conic-gradient(from var(--${ROOT}-turn), transparent 0deg, #000 calc(180deg - var(--${ROOT}-gap)), transparent calc(180deg - var(--${ROOT}-gap)), transparent 180deg, #000 calc(360deg - var(--${ROOT}-gap)), transparent calc(360deg - var(--${ROOT}-gap)));
     mask: radial-gradient(farthest-side, transparent calc(100% - 2.4px), #000 calc(100% - 1.8px)), conic-gradient(from var(--${ROOT}-turn), transparent 0deg, #000 calc(180deg - var(--${ROOT}-gap)), transparent calc(180deg - var(--${ROOT}-gap)), transparent 180deg, #000 calc(360deg - var(--${ROOT}-gap)), transparent calc(360deg - var(--${ROOT}-gap)));
     -webkit-mask-composite: source-in; mask-composite: intersect; }
-  [data-mix] .${ROOT}-orb i { opacity: 1; transform: none; animation: ${ROOT}-turn 1.9s linear infinite, ${ROOT}-close var(--${ROOT}-mix, 20s) linear var(--${ROOT}-mixed, 0s) both; }
-  [data-mix] .${ROOT}-orb { animation: ${ROOT}-spin 2.6s linear infinite; }
+  [data-mix] .${ROOT}-orb i { opacity: 1; transform: none; animation: ${ROOT}-turn 1.9s steps(38) infinite, ${ROOT}-close var(--${ROOT}-mix, 20s) steps(115) var(--${ROOT}-mixed, 0s) both; }
+  [data-mix] .${ROOT}-orb { animation: ${ROOT}-spin 2.6s steps(52) infinite; }
   [data-mix] .${ROOT}-orb::after { opacity: .85; }
   /* A mashup shows both songs where the title is: the playing one and the one sung over it, with what
      makes it a mashup between them */
   .${ROOT}-duo { display: none; min-width: 0; max-width: 100%; line-height: 1.25; }
   body.${ROOT}-mashing .${ROOT}-duo { display: block; }
   body.${ROOT}-mashing [data-test="footer-track-title"] { display: none !important; }
-  .${ROOT}-duo .tag { font: 800 9px/1 system-ui, sans-serif; letter-spacing: 1.8px; margin-bottom: 3px; background: linear-gradient(90deg, #33ffee, #5b8cff, #b45cff, #ff5ea8, #33ffee); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: ${ROOT}-slide 6s linear infinite; }
+  .${ROOT}-duo .tag { font: 800 9px/1 system-ui, sans-serif; letter-spacing: 1.8px; margin-bottom: 3px; background: linear-gradient(90deg, #33ffee, #5b8cff, #b45cff, #ff5ea8, #33ffee); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: ${ROOT}-slide 6s steps(72) infinite; }
   .${ROOT}-duo .names { display: flex; align-items: baseline; gap: 6px; font-size: 14px; font-weight: 700; white-space: nowrap; }
   .${ROOT}-duo .names span { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
   /* (themes that colour every span from the cover do it with !important: these must outrank them) */
   .${ROOT}-duo .names .a { color: #7ffcf0 !important; }
   .${ROOT}-duo .names .b { color: #ff9cc7 !important; }
-  .${ROOT}-duo .names i { flex: none; font-style: normal; font-weight: 800; background: linear-gradient(135deg, #33ffee, #b45cff, #ff5ea8); -webkit-background-clip: text; background-clip: text; color: transparent !important; display: inline-block; animation: ${ROOT}-cross 5s ease-in-out infinite; }
+  .${ROOT}-duo .names i { flex: none; font-style: normal; font-weight: 800; background: linear-gradient(135deg, #33ffee, #b45cff, #ff5ea8); -webkit-background-clip: text; background-clip: text; color: transparent !important; display: inline-block; animation: ${ROOT}-cross 5s steps(36) infinite; }
   .${ROOT}-duo .by { font-size: 11px; opacity: .6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   @keyframes ${ROOT}-slide { to { background-position: -200% 0; } }
   @keyframes ${ROOT}-cross { 0%, 100% { transform: rotate(0deg) scale(1); } 50% { transform: rotate(180deg) scale(1.25); } }
@@ -79,7 +83,7 @@ const css = `
   /* While the full DJ runs TIDAL's queue, shuffle and repeat would break it: they're switched off and greyed out */
   body.${ROOT}-locked [data-test="shuffle"], body.${ROOT}-locked [data-test="repeat"] { opacity: .25 !important; pointer-events: none !important; cursor: default !important; }
 
-  .${ROOT}-caption { position: fixed; z-index: 9998; max-width: 340px; padding: 10px 14px; border-radius: 14px; background: rgba(18,18,24,.92); backdrop-filter: blur(14px); color: #fff; font-size: 13px; line-height: 1.45; box-shadow: 0 8px 30px rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.08); pointer-events: none; opacity: 0; transform: translateY(6px); transition: opacity .25s ease, transform .25s ease; }
+  .${ROOT}-caption { position: fixed; z-index: 9998; max-width: 340px; padding: 10px 14px; border-radius: 14px; background: rgba(18,18,24,.96); color: #fff; font-size: 13px; line-height: 1.45; box-shadow: 0 8px 30px rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.08); pointer-events: none; opacity: 0; transform: translateY(6px); transition: opacity .25s ease, transform .25s ease; }
   .${ROOT}-caption.show { opacity: 1; transform: none; }
   .${ROOT}-caption b { display: block; font-size: 10px; letter-spacing: .8px; text-transform: uppercase; opacity: .6; margin-bottom: 3px; font-weight: 700; }
 
@@ -634,11 +638,27 @@ export const mountUi = (unloads: Set<LunaUnload>, openStage: () => void) => {
   const onResize = () => (open || caption.classList.contains("show")) && position();
   window.addEventListener("resize", onResize);
 
+  // The orb turns while the DJ plays: a few degrees ten times a second (see the note at its style)
+  let turn = 0;
+  const turning = setInterval(() => {
+    if (document.hidden) return;
+    const how = wrap.dataset.dj;
+    if (how !== "playing" && how !== "follow") return;
+    turn = (turn + (how === "playing" ? 4 : 2.25)) % 360;
+    // (under the full screen only the panel's can be seen)
+    const seen = document.body.classList.contains(`${ROOT}-stage-on`) ? `.${ROOT}-panel .${ROOT}-orb` : `.${ROOT}-orb`;
+    for (const o of document.querySelectorAll<HTMLElement>(seen)) if (o.offsetParent) o.style.setProperty("--spin", `${turn}deg`);
+  }, 100);
+
   // The orb moves with the DJ's voice
   let raf = 0;
-  const pulse = () => {
+  let pulsed = 0;
+  const pulse = (time: number) => {
     raf = 0;
     if (disposed) return;
+    // (thirty times a second at most)
+    if (getStatus().talking && time - pulsed < 28) return void (raf = requestAnimationFrame(pulse));
+    pulsed = time;
     const lvl = getStatus().talking ? voiceLevel() : 0;
     // (under the full screen only the panel's orb can be seen: the others are left alone, each move of one is a redraw)
     const seen = document.body.classList.contains(`${ROOT}-stage-on`) ? `.${ROOT}-panel .${ROOT}-orb` : `.${ROOT}-orb`;
@@ -717,6 +737,7 @@ export const mountUi = (unloads: Set<LunaUnload>, openStage: () => void) => {
 
   const dispose = () => {
     disposed = true;
+    clearInterval(turning);
     observer.disconnect();
     offStatus();
     cancelAnimationFrame(raf);

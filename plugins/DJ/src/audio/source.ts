@@ -4,6 +4,13 @@ import type { PlaybackInfo } from "@luna/lib";
 
 const lib = () => window.luna.lib!;
 
+/** `job`, or an error saying `what` once `ms` have gone by without it */
+export const within = <T>(job: Promise<T>, ms: number, what: string) =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${what} (waited ${Math.round(ms / 1000)} s)`)), ms);
+    job.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+
 export type TrackStream = { urls: string[]; encryptionType?: string; keyId?: string; replayGain: number; peak: number; quality: string };
 
 /**
@@ -14,7 +21,8 @@ export type TrackStream = { urls: string[]; encryptionType?: string; keyId?: str
  * those would now be kept as an answer of its own.
  */
 export const trackStream = async (id: string, quality: "LOSSLESS" | "HIGH"): Promise<TrackStream> => {
-  const info = (await lib().getPlaybackInfo(id, quality)) as PlaybackInfo | undefined;
+  // (An answer that never comes must not be waited for: the DJ would be "getting ready" for good)
+  const info = (await within(lib().getPlaybackInfo(id, quality), 15_000, "TIDAL didn't say where the track is")) as PlaybackInfo | undefined;
   if (!info) throw new Error(`Track ${id} is not available to stream`);
   const meta = info as any;
   const base = {

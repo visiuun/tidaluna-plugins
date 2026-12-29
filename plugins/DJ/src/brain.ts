@@ -18,6 +18,7 @@ import { labelFor } from "../../TrueTaste/src/genres";
 import { buildProfile, VERSION_RE, versionText, type Profile } from "../../TrueTaste/src/profile";
 import { clusterSeeds, scoreCandidates, type Candidate, type Cluster } from "../../TrueTaste/src/rank";
 import genreList from "file://../../TrueTaste/assets/genres.txt";
+import { bare, matches, meant, plain, readings, type Found as FoundSong, type Named } from "./named";
 import { dot, normalize, normTag, tagVector } from "../../TrueTaste/src/tagspace";
 import type { Track } from "../../TrueTaste/src/types";
 import { trackVector } from "../../TrueTaste/src/vectors";
@@ -28,6 +29,7 @@ import { speakable, type Taste, type TrackFacts } from "./talk/script";
 import { nativeReady } from "./access";
 import { putOff } from "./later";
 import { versionsOf } from "./versions";
+import { within } from "./audio/source";
 
 export type { Track };
 export type Kind = "more" | "onRepeat" | "recentLikes" | "throwback" | "taste" | "discovery" | "artist" | "forgotten" | "mood" | "dailyMix" | "usual" | "request";
@@ -47,7 +49,7 @@ export type Facts = {
   /** What TIDAL's playlist AI called what it put together for a request */
   aiTitle?: string;
   /** How a request was understood */
-  matched?: "artist" | "vibe" | "radio" | "year" | "playlist";
+  matched?: "artist" | "vibe" | "radio" | "year" | "playlist" | "song";
 };
 export type Segment = { kind: Kind; key: string; title: string; tracks: Track[]; facts: Facts; anchor?: Anchor };
 /** The sound the DJ is staying with until it's asked for something else */
@@ -68,7 +70,10 @@ const MONTHS = ["January", "February", "March", "April", "May", "June", "July", 
 // What the DJ has played and talked about, so sets don't repeat themselves
 type Memory = { played: Record<string, number>; themes: { key: string; at: number }[]; sessions: number; lastSessionAt: number; scratchPlaylist?: string };
 let memory: Memory = { played: {}, themes: [], sessions: 0, lastSessionAt: 0 };
+/** What was kept from before has been read (see load): until then nothing is written over it */
+let remembered = false;
 const saveMemory = putOff(() => {
+  if (!remembered) return void initBrain().then(saveMemory, () => {});
   const cutoff = Date.now() - 30 * DAY;
   for (const [id, at] of Object.entries(memory.played)) if (at < cutoff) delete memory.played[id];
   memory.themes = memory.themes.filter((t) => t.at > cutoff).slice(-60);
@@ -109,6 +114,7 @@ const vectorOf = (id: string) => {
 };
 let ownTracks: Record<string, Track> = {};
 const saveTracks = putOff(() => {
+  if (!remembered) return void initBrain().then(saveTracks, () => {});
   const ids = Object.keys(ownTracks);
   for (const id of ids.slice(0, Math.max(0, ids.length - 3000))) delete ownTracks[id];
   writeDoc("tracks", JSON.stringify(ownTracks)).catch(() => {});
@@ -116,10 +122,10 @@ const saveTracks = putOff(() => {
 
 /** Track details for ids we don't have yet (kept in the DJ's own cache; TrueTaste's files are never written) */
 export const ensureTracks = async (ids: string[]) => {
-  const missing = [...new Set(ids)].filter((id) => !tracks[id]);
+  const missing = [...new Set(ids)].filter((id) => !trackInfo(id));
   if (!missing.length) return;
   for (let i = 0; i < missing.length; i += 60) {
-    const batch = await api.hydrateTracks(missing.slice(i, i + 60)).catch((err) => {
+    const batch = await within(api.hydrateTracks(missing.slice(i, i + 60)), 10_000, "TIDAL didn't answer").catch((err) => {
       if (api.isAbort(err)) throw err;
       warn("Couldn't read track details", err);
       return [] as Track[];
@@ -134,7 +140,7 @@ export const ensureTracks = async (ids: string[]) => {
 };
 
 /** Details of a track the DJ has read (see ensureTracks) */
-export const trackInfo = (id: string): Track | undefined => tracks[id];
+export const trackInfo = (id: string): Track | undefined => tracks[id] ?? ownTracks[id];
 
 // How often each track was played and when last, from the listens that were counted (not skips)
 type Listens = { n: number; last: number; /** times started, and of those heard to the end */ starts: number; whole: number; first: number; /** the first was from Your Daily Discovery */ daily: boolean };
@@ -344,9 +350,14 @@ const load = async () => {
   const t0 = Date.now();
   api.setRequestGap(110);
   await loadAll();
-  ownTracks = parse(await readDoc("tracks"), {} as Record<string, Track>);
+  if (!remembered) {
+    // (a song may have been picked up before this: what was learned of it, and that it was played, goes with what was kept)
+    ownTracks = { ...parse(await readDoc("tracks"), {} as Record<string, Track>), ...ownTracks };
+    const kept = { played: {}, themes: [], sessions: 0, lastSessionAt: 0, ...parse(await readDoc("memory"), {} as Partial<Memory>) } as Memory;
+    memory = { ...kept, played: { ...kept.played, ...memory.played }, themes: [...kept.themes, ...memory.themes], sessions: kept.sessions + memory.sessions, lastSessionAt: Math.max(kept.lastSessionAt, memory.lastSessionAt) };
+    remembered = true;
+  }
   for (const [id, t] of Object.entries(ownTracks)) tracks[id] ??= t;
-  memory = { ...memory, ...parse(await readDoc("memory"), {}) };
   const fromTrueTaste = !!state.librarySyncAt && Date.now() - state.librarySyncAt < 3 * DAY;
   trueTaste = fromTrueTaste && state.events.length >= 30;
   if (!fromTrueTaste) await lightSync();
@@ -1283,16 +1294,45 @@ export const mashupCandidates = async (a: Track, bpm: number, keys: MusicKey[]):
   return out;
 };
 
-/** A song named by the user: the best match TIDAL's search has for it */
+type SearchedTrack = { id: number; title?: string; version?: string | null; popularity?: number; duration?: number; streamReady?: boolean; allowStreaming?: boolean; artists?: { name: string }[] };
+/** What TIDAL's search finds for a request as it was typed and without what asks for it, and what your own music has by that name */
+const searchSongs = async (text: string): Promise<FoundSong[]> => {
+  const { names } = readings(text);
+  const short = names[1] ?? names[0] ?? text.trim();
+  const queries = [...new Set([short, short.replace(/ by /g, " "), names[0] ?? short])];
+  const answers = await Promise.all(queries.map((query) => api.v1<{ items?: SearchedTrack[] }>("search/tracks", { query, limit: 20 }).catch(() => undefined)));
+  if (answers.every((a) => !a)) throw new Error("TIDAL's search didn't answer");
+  const out = new Map<string, FoundSong>();
+  const yours = (id: string) => !!profile?.seeds.has(id);
+  for (const res of answers)
+    for (const t of res?.items ?? []) {
+      const id = String(t.id);
+      // (Long tracks are left out: decoded audio is held in memory)
+      if (out.has(id) || t.streamReady === false || t.allowStreaming === false || !t.title || (t.duration !== undefined && (t.duration < 60 || t.duration > 600))) continue;
+      out.set(id, { id, title: t.title, version: t.version ?? undefined, artists: (t.artists ?? []).map((a) => a.name), popularity: t.popularity, yours: yours(id) });
+    }
+  const said = plain(text);
+  for (const id of profile?.seeds.keys() ?? []) {
+    const t = tracks[id];
+    if (!t?.available || out.has(id) || t.duration < 60 || t.duration > 600 || !said.includes(bare(t.title))) continue;
+    out.set(id, { id, title: t.title, version: t.version, artists: t.artists.map((a) => a.name), popularity: t.popularity === undefined ? undefined : t.popularity * 100, yours: true });
+  }
+  return [...out.values()];
+};
+/** The first of these that can be played */
+const playable = async (ids: string[]) => {
+  for (let i = 0; i < ids.length; i += 8) {
+    const some = ids.slice(i, i + 8);
+    await ensureTracks(some);
+    const t = some.map((id) => tracks[id]).find((x) => x?.available && x.duration >= 60 && x.duration <= 600);
+    if (t) return t;
+  }
+};
+
+/** A song named by the user: the one by that name, or else the best match TIDAL's search has for it */
 export const findTrack = async (query: string, not?: string): Promise<Track | undefined> => {
-  const res = await api.v1<{ items?: { id: number; streamReady?: boolean; allowStreaming?: boolean }[] }>("search/tracks", { query: query.trim(), limit: 8 });
-  const ids = (res?.items ?? [])
-    .filter((t) => t.streamReady !== false && t.allowStreaming !== false)
-    .map((t) => String(t.id))
-    .filter((id) => id !== not);
-  await ensureTracks(ids);
-  // (Long tracks are left out: decoded audio is held in memory)
-  return ids.map((id) => tracks[id]).find((t) => t?.available && t.duration >= 60 && t.duration <= 600);
+  const found = (await searchSongs(query)).filter((f) => f.id !== not);
+  return playable([...new Set([...matches(query, found).map((m) => m.found.id), ...found.map((f) => f.id)])]);
 };
 
 // ------------------ REQUESTS ------------------
@@ -1319,19 +1359,81 @@ export const request = async (text: string, current?: Track, progress?: Progress
     asked--;
   }
 };
+/** The words the genres' names are made of ("deep", "funk") */
+let genreWords: Set<string> | undefined;
+const isGenreWord = (w: string) => (genreWords ??= new Set(genreList.split("\n").flatMap((g) => plain(g).split(" ")).filter((x) => x.length > 2))).has(w) || isGenre(w);
+
+/**
+ * The song a request names, if it names one, and how sure that is ("something new" and "late night" are titles
+ * too). TIDAL's playlist AI, which everything else goes to, answers a title with songs that go with it.
+ */
+const songNamed = async (text: string): Promise<{ track: Track; sure: boolean } | undefined> => {
+  const found = matches(text, await searchSongs(text));
+  const best = found[0];
+  if (!best) return;
+  // (most artists' names are a song's too, and the artist is who is meant then)
+  let artist: number | undefined;
+  if (best.how === "title") {
+    const res = await api.v1<{ items?: { name: string; popularity?: number }[] }>("search/artists", { query: best.name, limit: 5 }).catch(() => undefined);
+    const by = (res?.items ?? []).filter((a) => plain(a.name) === best.name).map((a) => a.popularity ?? 0);
+    if (by.length) artist = Math.max(...by);
+  }
+  const how = meant(text, best, isGenreWord, artist);
+  if (!how) return void log(`"${text.trim()}" is also a song (${best.found.artists[0]} - ${best.found.title}), but not taken for one`);
+  // (the same song by the same artist, should this recording of it not play)
+  const same = found.filter((m: Named) => m.name === best.name && m.how === best.how);
+  const track = await playable([...new Set(same.map((m) => m.found.id))]);
+  return track && { track, sure: how === "surely" };
+};
+
+/** A set that opens with the song asked for and goes on with what goes with it */
+const songSet = async (song: Track, text: string, current?: Track): Promise<Segment> => {
+  const n = size();
+  const [similar, mix] = await Promise.all([api.similarTracks(song.id).catch(() => [] as string[]), api.trackMixItems(song.id).catch(() => [] as string[])]);
+  const ids = [...new Set([...similar, ...mix.slice(0, 40)])];
+  const rest = await pick(
+    ids.map((id, i) => ({ id, w: 1 / (1 + i / 12) })),
+    wide(),
+    { exclude: new Set([song.id, ...(current ? [current.id] : [])]) },
+  ).catch(() => [] as Track[]);
+  // (another version of the song that was asked for isn't what comes after it)
+  const others = rest.filter((t) => baseTitle(t) !== baseTitle(song));
+  // (it is what is playing: more like it, then)
+  if (song.id === current?.id && others.length >= 2) return { kind: "request", key: `request:song:${song.id}`, title: `You asked: ${song.title}`, tracks: bestChain(others, n, song), facts: { query: text.trim(), matched: "radio", artist: song.artists[0]?.name }, anchor: await anchorFromTrack(song.id) };
+  return {
+    kind: "request",
+    key: `request:song:${song.id}`,
+    title: `You asked: ${song.title}`,
+    tracks: [song, ...bestChain(others, n - 1, song)],
+    facts: { query: text.trim(), matched: "song", artist: song.artists[0]?.name },
+    anchor: await anchorFromTrack(song.id),
+  };
+};
+
 const answer = async (text: string, current?: Track, progress?: Progress): Promise<Segment | Command | null> => {
-  await initBrain();
   const q = text.toLowerCase().replace(/[^\p{L}\p{N}' ]+/gu, " ").replace(/\s+/g, " ").trim();
   if (!q) return null;
-  if (/^(stop|quit|exit|bye|goodbye|turn (it |yourself )?off|that'?s (all|enough)|good ?night)\b/.test(q)) return { command: "stop" };
+  // ("stop" by itself, or with what is to stop. "Stop talking" isn't that, and "Bye Bye Bye" is a song)
+  const off = /^(stop|quit|exit|bye|goodbye|turn (it |yourself )?off|that'?s (all|enough)|good ?night)\b/;
+  if (new RegExp(`${off.source}( (it|now|please|playing|everything|for (now|today|tonight)|thanks|thank you|dj|(the |this )?(dj|music|session)))*$`).test(q)) return { command: "stop" };
   if (/^(skip|next)( (this|it|one|song|track))*$/.test(q) || /\bskip this\b/.test(q)) return { command: "skip" };
-  if (/\b(less|stop|no|quit|without|zero)\b.{0,12}\b(talk|talking|chatter|chat|commentary|speaking)\b|\b(shut up|be quiet|just (the )?music)\b/.test(q)) return { command: "quiet" };
+  if (/\b(less|stop|no|quit|without|zero)\b.{0,12}\b(talk|talking|chatter|chatting|chat|commentary|speaking|yapping)\b|\b(talk|chat|speak) less\b|\b(shut up|be quiet|just (the )?music)\b/.test(q)) return { command: "quiet" };
   if (/\b(more|start|bring back)\b.{0,12}\b(talk|talking|chatter|commentary)\b|\btalk (to me|more)\b/.test(q)) return { command: "chatty" };
 
+  // (an order needs nothing of your music, and doesn't wait for it)
+  await initBrain();
   const p = profile!;
   const n = size();
   const title = `You asked: ${text.trim()}`;
   const done = (list: Track[], facts: Facts): Segment | null => (list.length >= 2 ? { kind: "request", key: `request:${q}`, title, tracks: flow(list, current), facts: { query: text.trim(), ...facts } } : null);
+
+  // A song by its name: that song, now, and on from there
+  const named = await songNamed(text).catch((err) => void warn("Couldn't look for a song by that name", err));
+  if (named?.sure) {
+    log(`Request "${text.trim()}": the song ${named.track.artists[0]?.name} - ${named.track.title}`);
+    return songSet(named.track, text, current);
+  }
+  if (off.test(q)) return { command: "stop" };
 
   // Things the DJ already knows how to do
   if (/\b(throwback|throwbacks|nostalgi\w*|old (stuff|songs|favou?rites)|back in the day|memory lane)\b/.test(q)) {
@@ -1369,6 +1471,12 @@ const answer = async (text: string, current?: Track, progress?: Progress): Promi
     for (const [id, at] of Object.entries(state.likes)) if (new Date(at).getFullYear() === y) ids.set(id, Math.max(ids.get(id) ?? 0, 0.5));
     const s = done(await pick([...ids.entries()].map(([id, w]) => ({ id, w })), n), { matched: "year", year: y });
     if (s) return s;
+  }
+
+  // (a well-known song whose name could be a mood as well: "Calm Down")
+  if (named) {
+    log(`Request "${text.trim()}": taken for the song ${named.track.artists[0]?.name} - ${named.track.title}`);
+    return songSet(named.track, text, current);
   }
 
   // Everything else goes to TIDAL's playlist AI, which actually knows what "brazilian funk" is

@@ -7,10 +7,13 @@ const DSP = (() => {
   "use strict";
 
   // ------------------ FFT ------------------
+  // (Everything here is worked out on this for a second and more of processor time per song, on a slow computer several:
+  // so the numbers are doubles throughout, which spares turning every one of them from and to a float, the first two
+  // rounds, which need no multiplying, are done in one, and the sound of two moments goes through it at once: see pairOf)
   const makeFFT = (n) => {
     const levels = Math.log2(n);
-    const cos = new Float32Array(n / 2);
-    const sin = new Float32Array(n / 2);
+    const cos = new Float64Array(n / 2);
+    const sin = new Float64Array(n / 2);
     for (let i = 0; i < n / 2; i++) {
       cos[i] = Math.cos((2 * Math.PI * i) / n);
       sin[i] = Math.sin((2 * Math.PI * i) / n);
@@ -33,20 +36,79 @@ const DSP = (() => {
           im[j] = t;
         }
       }
-      for (let size = 2; size <= n; size *= 2) {
+      for (let i = 0; i + 3 < n; i += 4) {
+        const ar = re[i] + re[i + 1];
+        const ai = im[i] + im[i + 1];
+        const br = re[i] - re[i + 1];
+        const bi = im[i] - im[i + 1];
+        const cr = re[i + 2] + re[i + 3];
+        const ci = im[i + 2] + im[i + 3];
+        const dr = re[i + 2] - re[i + 3];
+        const di = im[i + 2] - im[i + 3];
+        re[i] = ar + cr;
+        im[i] = ai + ci;
+        re[i + 1] = br + di;
+        im[i + 1] = bi - dr;
+        re[i + 2] = ar - cr;
+        im[i + 2] = ai - ci;
+        re[i + 3] = br - di;
+        im[i + 3] = bi + dr;
+      }
+      for (let size = 8; size <= n; size *= 2) {
         const half = size / 2;
         const step = n / size;
         for (let i = 0; i < n; i += size) {
-          for (let j = i, k = 0; j < i + half; j++, k += step) {
-            const tre = re[j + half] * cos[k] + im[j + half] * sin[k];
-            const tim = -re[j + half] * sin[k] + im[j + half] * cos[k];
-            re[j + half] = re[j] - tre;
-            im[j + half] = im[j] - tim;
-            re[j] += tre;
-            im[j] += tim;
+          for (let j = i, h = i + half, k = 0; j < i + half; j++, h++, k += step) {
+            const c = cos[k];
+            const s = sin[k];
+            const xr = re[h];
+            const xi = im[h];
+            const tre = xr * c + xi * s;
+            const tim = xi * c - xr * s;
+            const ur = re[j];
+            const ui = im[j];
+            re[h] = ur - tre;
+            im[h] = ui - tim;
+            re[j] = ur + tre;
+            im[j] = ui + tim;
           }
         }
       }
+    };
+  };
+  /**
+   * The strength (squared) of every frequency in two moments of one sound at once: sound is real numbers, so one moment
+   * goes in as the real part and the next as the imaginary one, and the two are told apart afterwards. Half the work.
+   * `at(t)` is where moment t starts in `x`; `power(t)` gives the squares of the first n / 2 of moment t (asked for in
+   * order), good until the next pair is worked out.
+   */
+  const pairOf = (n, x, win, frames, hop) => {
+    const fft = makeFFT(n);
+    const re = new Float64Array(n);
+    const im = new Float64Array(n);
+    const first = new Float64Array(n / 2 + 1);
+    const second = new Float64Array(n / 2 + 1);
+    let have = -1;
+    return (t) => {
+      if (t === have + 1 && have >= 0) return second;
+      have = t;
+      const o = t * hop;
+      const o2 = t + 1 < frames ? o + hop : -1;
+      for (let i = 0; i < n; i++) {
+        re[i] = x[o + i] * win[i];
+        im[i] = o2 < 0 ? 0 : x[o2 + i] * win[i];
+      }
+      fft(re, im);
+      for (let k = 1; k <= n / 2; k++) {
+        const j = n - k;
+        const ar = re[k] + re[j];
+        const ai = im[k] - im[j];
+        const br = im[k] + im[j];
+        const bi = re[j] - re[k];
+        first[k] = (ar * ar + ai * ai) / 4;
+        second[k] = (br * br + bi * bi) / 4;
+      }
+      return first;
     };
   };
 
@@ -77,10 +139,9 @@ const DSP = (() => {
     const H = 256;
     const fps = sr / H;
     const frames = Math.max(0, Math.floor((x.length - N) / H) + 1);
-    const fft = makeFFT(N);
     const win = hann(N);
-    const re = new Float32Array(N);
-    const im = new Float32Array(N);
+    const power = pairOf(N, x, win, frames, H);
+    const re = new Float64Array(N / 2);
     const binHz = sr / N;
 
     // ~1/3 octave bands from 30 Hz up
@@ -113,15 +174,13 @@ const DSP = (() => {
       for (let i = 0; i < N; i++) {
         const v = x[o + i];
         e += v * v;
-        re[i] = v * win[i];
-        im[i] = 0;
       }
       energy[t] = e / N;
-      fft(re, im);
+      const strong = power(t);
       let be = 0;
       let te = 0;
       for (let k = 1; k < N / 2; k++) {
-        const p = (re[k] * re[k] + im[k] * im[k]) * norm * norm;
+        const p = strong[k] * norm * norm;
         re[k] = p;
         if (k <= kickBin) {
           const mag = Math.sqrt(p);
@@ -157,10 +216,7 @@ const DSP = (() => {
     const N2 = 4096;
     const H2 = 1024;
     const frames2 = Math.max(0, Math.floor((x.length - N2) / H2) + 1);
-    const fft2 = makeFFT(N2);
-    const win2 = hann(N2);
-    const re2 = new Float32Array(N2);
-    const im2 = new Float32Array(N2);
+    const power2 = pairOf(N2, x, hann(N2), frames2, H2);
     const chroma = new Float32Array(frames2 * 12);
     const binPc = new Int8Array(N2 / 2).fill(-1);
     for (let k = 1; k < N2 / 2; k++) {
@@ -170,16 +226,11 @@ const DSP = (() => {
       binPc[k] = ((Math.round(midi) % 12) + 12) % 12;
     }
     for (let t = 0; t < frames2; t++) {
-      const o = t * H2;
-      for (let i = 0; i < N2; i++) {
-        re2[i] = x[o + i] * win2[i];
-        im2[i] = 0;
-      }
-      fft2(re2, im2);
+      const strong = power2(t);
       for (let k = 1; k < N2 / 2; k++) {
         const pc = binPc[k];
         if (pc < 0) continue;
-        chroma[t * 12 + pc] += Math.sqrt(re2[k] * re2[k] + im2[k] * im2[k]);
+        chroma[t * 12 + pc] += Math.sqrt(strong[k]);
       }
     }
 
@@ -1343,10 +1394,7 @@ const DSP = (() => {
     const N = 4096;
     const H = 1024;
     const frames = Math.max(0, Math.floor((xd.length - N) / H) + 1);
-    const fft = makeFFT(N);
-    const win = hann(N);
-    const re = new Float32Array(N);
-    const im = new Float32Array(N);
+    const power = pairOf(N, xd, hann(N), frames, H);
     const binHz = srd / N;
     const kLo = Math.max(2, Math.floor(38 / binHz));
     const kSplit = Math.round(230 / binHz);
@@ -1359,18 +1407,13 @@ const DSP = (() => {
     let ty = 0;
     let tw = 0;
     for (let t = 0; t < frames; t++) {
-      const o = t * H;
-      for (let i = 0; i < N; i++) {
-        re[i] = xd[o + i] * win[i];
-        im[i] = 0;
-      }
-      fft(re, im);
+      const strong = power(t);
       let maxB = 0;
       let maxT = 0;
       let sb = 0;
       let st = 0;
       for (let k = kLo - 1; k <= kHi + 1; k++) {
-        const m = Math.sqrt(re[k] * re[k] + im[k] * im[k]);
+        const m = Math.sqrt(strong[k]);
         mag[k] = m;
         if (k < kSplit) {
           sb += m * m;

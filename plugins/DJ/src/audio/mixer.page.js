@@ -221,7 +221,9 @@ registerProcessor("dj-limiter", Limiter);
     voice.connect(voiceMeter);
     limiter.connect(master).connect(ctx.destination);
     limiter.connect(outMeter);
-    await ctx.resume();
+    // (A device that doesn't answer, a headset that is asleep or one another program has to itself, had this wait for good
+    // and the DJ with it: it goes on after three seconds, and the clock is watched from then on, see KEPT GOING)
+    await Promise.race([ctx.resume().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
     ctx.addEventListener("statechange", () => wanted && ctx.state !== "running" && ctx.state !== "closed" && void ctx.resume().catch(() => {}));
     lastMoved = performance.now();
     setInterval(keepGoing, 300);
@@ -2405,10 +2407,12 @@ registerProcessor("dj-limiter", Limiter);
    *         A.hurry: it was asked for, and is waited for: the sooner it starts the better, by a lot;
    *         B.heard: how much of B is voice, [second, share], as far as it has been listened to (see meet.ts)
    *   free: the second track was asked for by name: it is taken further in tempo and pitch to fit
+   *   loose: ...and lands wherever there is a line to land on, no place in it having been good enough (it is asked for
+   *         by name, so it is that or nothing: this asks itself again with it)
    *   exact: the drums are lined up to the fraction of a millisecond (takes a few seconds; for the pair
    *         that is going to be played)
    */
-  const mashMatch = async ({ a, b, A, B, free, exact }) => {
+  const mashMatch = async ({ a, b, A, B, free, exact, loose }) => {
     const ta = tracks.get(a);
     const tb = tracks.get(b);
     if (!ta || !tb) throw new Error("track not loaded");
@@ -2435,21 +2439,36 @@ registerProcessor("dj-limiter", Limiter);
     const SPEED = free ? 0.085 : 0.06;
     const SEMITONES = free ? 3 : 2;
     const ways = [];
-    if (Math.abs(R - 1) <= SPEED) {
+    if (Math.abs(R - 1) <= SPEED && !(free && B.whole)) {
       for (let k = -SEMITONES; k <= SEMITONES; k++) {
         const voice = 100 * k + tuneA - tuneB - natural;
         if (Math.abs(voice) > 100 * SEMITONES + 35) continue;
         ways.push(Math.abs(voice) < 9 ? { k, pitch: R, joins: 0, off: voice, voice: 0 } : { k, pitch: R, joins: 0, off: 0, voice });
       }
     } else if (free) {
-      // Further apart than that, and asked for by name: the song itself is moved to a pitch that is in tune,
+      // Further apart than that, and asked for by name: played faster or slower all the same, as a record, and its singer
+      // (or this song's) moved into key alone, as above. Nothing is cut out of it, and it is in key: moved as a whole it
+      // had to be in key at whatever pitch its tempo left it near, which for most songs it isn't.
+      if (!B.whole)
+        for (let k = -12; k <= 12; k++) {
+          const voice = 100 * k + tuneA - tuneB - natural;
+          if (Math.abs(voice) <= 100 * SEMITONES + 50) ways.push(Math.abs(voice) < 9 ? { k, pitch: R, joins: 0, off: voice, voice: 0 } : { k, pitch: R, joins: 0, off: 0, voice });
+        }
+      // Or (the only way where nobody sings, and the two bands play together) the song itself is moved to a pitch that is in tune,
       // and the rest of the tempo is made up by leaving out or repeating a few milliseconds here and there
       // (see dsp.js). It is heard, on held notes; it is that or no mashup of these two.
-      for (let k = -2; k <= 2; k++) {
+      // (However far apart they are: with its beat read at half or double time the other song is never more than two
+      // fifths faster or slower than this one, and it is played that much faster or slower. It used to be refused past a
+      // fifth. Most of the way is made by pitch, the way a record played too fast goes up, which stays clean; joins are
+      // kept to what is needed beyond that)
+      const all = [];
+      for (let k = -5; k <= 5; k++) {
         const pitch = Math.pow(2, (100 * k + tuneA - tuneB) / 1200);
-        const joins = R / pitch - 1;
-        if (Math.abs(joins) <= 0.08) ways.push({ k, pitch, joins, off: 0, voice: 0 });
+        all.push({ k, pitch, joins: R / pitch - 1, off: 0, voice: 0 });
       }
+      const least = Math.min(...all.map((w) => Math.abs(w.joins)));
+      const LIMIT = Math.max(0.08, least + 0.05);
+      ways.push(...all.filter((w) => Math.abs(w.joins) <= LIMIT && (Math.abs(w.k) <= 2 || Math.abs(w.joins) <= 0.08)));
     }
     if (!ways.length) return { ok: false, why: "tempo", ...detail };
 
@@ -2481,7 +2500,7 @@ registerProcessor("dj-limiter", Limiter);
     /** The bars kept around a landing: this many before it (the longest build), and this many after (the longest ride) */
     const BEFORE = 48;
     const AFTER = 32;
-    const TAIL = 45; // seconds of B that are left for it alone after it has landed
+    const TAIL = loose ? 16 : 45; // seconds of B that are left for it alone after it has landed
     const HORIZON = A.horizon || 100;
 
     // Where B can land: where its bass arrives and stays (a drop), where a section of it starts, where its
@@ -2505,14 +2524,14 @@ registerProcessor("dj-limiter", Limiter);
       // (...and it has to last: the eight bars after those as well, give or take. A drop that is over after eight
       // bars leaves the listener in a break before the song has had its say)
       const under = Math.min(dBOf(after, full.bb), dBOf(Math.min(meanOf(near8, 8, 10, "et"), meanOf(near8, 8, 16, "et")), full.bt) + 1, dBOf(meanOf(near8, 16, 24, "eb"), full.bb) + 2);
-      if (under < -4.5) return;
+      if (under < -4.5 && !loose) return;
       // (and no hole in it: a song that lands and is nearly gone two bars on is heard as the volume going down just as the
       // mashup ends. The quietest two bars of the sixteen after the line)
       let hole = 0;
       for (let x = 8; x < 23; x++) hole = Math.min(hole, dBOf(meanOf(near8, x, x + 2, "eb") + meanOf(near8, x, x + 2, "et"), full.bb + full.bt));
       if (kind === "section") {
         if (lift >= 6) kind = "drop";
-        else if (change < 8) return;
+        else if (change < 8 && !loose) return;
       }
       const near = landsB.findIndex((l) => Math.abs(l.t - t) < 2 * barB);
       const land = { t, kind, lift: Math.max(-6, Math.min(24, lift)), under: Math.min(0, under), hole: Math.max(-20, hole) };
@@ -2527,8 +2546,11 @@ registerProcessor("dj-limiter", Limiter);
     if (!landsB.some((l) => l.kind === "drop")) {
       // (a song that never drops: every eight bars from where its intro ends is where something of it starts)
       for (let t = onBeatB(B.body) + 8 * barB; t < B.last - TAIL; t += 8 * barB) landB(t, "phrase", 0);
+      if (loose) for (let t = onBeatB(B.bar0) + 9 * barB; t < B.last - TAIL; t += 4 * barB) landB(t, "phrase", 0);
     }
-    if (!landsB.length) return { ok: false, why: "room", ...detail };
+    // (named, and nowhere in it is good enough to land on: any of its lines will do)
+    const again = () => mashMatch({ a, b, A, B, free, exact, loose: true });
+    if (!landsB.length) return free && !loose ? again() : { ok: false, why: "room", ...detail };
 
     // Where it can land in A: its own drops and section starts (on the beat they are on), and its phrase
     // lines: the bar lines eight bars on (four, at a pinch) from where the section they are in started
@@ -2764,7 +2786,7 @@ registerProcessor("dj-limiter", Limiter);
       }
     }
     detail.ways = [...byWay].map(([w, v]) => ({ k: w.k, voice: !!w.voice, joins: Math.round(w.joins * 1000) / 10, fit: Math.round(v.fit * 100) / 100, notes: Math.round(v.notes * 100) / 100 }));
-    if (!best) return { ok: false, why: "room", ...detail };
+    if (!best) return free && !loose ? again() : { ok: false, why: "room", ...detail };
     const { la, lb, n, way, WA, WB } = best;
 
     // What that is worth against the other eleven keys B could have been in: a real match stands out

@@ -10,9 +10,13 @@
   let session;
   let loading;
   let backend = "wasm";
+  let once;
   const hasGpu = async () => {
+    if (window.__noCard) return false;
     try {
-      return !!(await navigator.gpu?.requestAdapter());
+      // (a card that is only the processor pretending to be one is slower than the processor itself)
+      const adapter = await navigator.gpu?.requestAdapter();
+      return !!adapter && !(adapter.info?.isFallbackAdapter ?? adapter.isFallbackAdapter);
     } catch {
       return false;
     }
@@ -46,7 +50,13 @@
           session = await ort.InferenceSession.create(model, { executionProviders: ["webgpu"], graphOptimizationLevel: "all" });
           // (its first run sets the card up, some seconds: done now, not in the middle of a mashup)
           const n = Stems.SHAPE.reduce((a, b) => a * b, 1);
-          await session.run({ [session.inputNames[0]]: new ort.Tensor("float32", new Float32Array(n), Stems.SHAPE) });
+          const warm = () => session.run({ [session.inputNames[0]]: new ort.Tensor("float32", new Float32Array(n), Stems.SHAPE) });
+          await warm();
+          // (...and its second is how fast it is from then on, which is what a mashup is planned by)
+          const t = performance.now();
+          await warm();
+          once = Math.round(performance.now() - t);
+          if (once > 7000) throw new Error("it takes " + once + " ms a piece");
           backend = "webgpu";
         } catch (err) {
           console.warn("Vocal separator: the graphics card didn't work out, using the processor", err);
@@ -59,7 +69,7 @@
         backend = "wasm";
       }
       state.stage = "ready";
-      return { threads: ort.env.wasm.numThreads, ms: Math.round(performance.now() - t0), backend };
+      return { threads: ort.env.wasm.numThreads, ms: Math.round(performance.now() - t0), backend, run: once };
     })().catch((err) => {
       loading = undefined;
       state.stage = "idle";

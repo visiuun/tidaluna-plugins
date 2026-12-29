@@ -23,11 +23,13 @@ export const mixerClose = gated(mixer.mixerClose);
 export const mixerCarry = gated(mixer.mixerCarry);
 export const mixerCarried = gated(mixer.mixerCarried);
 export const mixerAdopt = gated(mixer.mixerAdopt);
+export const stepBack = gated(mixer.stepBack);
 export const playerShared = gated(mixer.playerShared);
 export const songCacheSize = gated(mixer.songCacheSize);
 export const clearSongCache = gated(mixer.clearSongCache);
 
 export const stemsReady = gated(stems.stemsReady);
+export const stemsCard = gated(stems.stemsCard);
 export const stemsSeparate = gated(stems.stemsSeparate);
 export const stemsPartsReady = gated(stems.stemsPartsReady);
 export const stemsTakeApart = gated(stems.stemsTakeApart);

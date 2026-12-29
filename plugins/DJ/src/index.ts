@@ -137,11 +137,11 @@ unloads.add(() => {
 });
 
 log("DJ loaded");
-// Whether this TIDAL can use the graphics card (WebGPU): it can't unless started with --enable-unsafe-webgpu
+// Whether this TIDAL can use the graphics card (WebGPU) as it stands: not until a mashup has had it switched on (see stems.native.ts)
 void (async () => {
   try {
     const adapter = await (navigator as any).gpu?.requestAdapter();
-    log(adapter ? `WebGPU: available (${[adapter.info?.vendor, adapter.info?.architecture].filter(Boolean).join(" ") || "GPU"}); the vocal separator runs on it` : "WebGPU: not available here (TIDAL has to be started with --enable-unsafe-webgpu); the vocal separator runs on the processor");
+    log(adapter ? `WebGPU: available (${[adapter.info?.vendor, adapter.info?.architecture].filter(Boolean).join(" ") || "GPU"}); the vocal separator runs on it` : "WebGPU: not available yet; the first mashup has it switched on where it can be");
   } catch (err) {
     log(`WebGPU: not available here (${String((err as Error)?.message ?? err)})`);
   }

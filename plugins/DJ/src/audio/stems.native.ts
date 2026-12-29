@@ -34,7 +34,10 @@ const getElectron = () => {
 
 const HOST = "dj-stems.invalid";
 const PAGE_URL = `https://${HOST}/`;
-const PARTITION = "visiuun-dj-stems"; // not "persist:", the files are kept by this module
+// (Kept on disk, for one thing: what the graphics card's driver makes of the networks. Made afresh every time this page
+// was opened, which is for nearly every song, that took five seconds, and for two of them nothing on TIDAL's screen
+// moved. Kept, it is one second and a tenth. The networks themselves are kept by this module)
+const PARTITION = "persist:visiuun-dj-stems";
 const ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
 const ORT_NEW = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
 /** Everything the page may load, by the name it asks for it under: where it comes from and what it must be */
@@ -43,7 +46,7 @@ const FILES: Record<string, { url: string; sha256: string; type: string }> = {
   "ort-wasm-simd-threaded.mjs": { url: `${ORT}ort-wasm-simd-threaded.mjs`, sha256: "745eb7c0ce6f18a6aa521971b2877babc7ffb27eecb58ab3bc6e5ef4692672e8", type: "text/javascript" },
   "ort-wasm-simd-threaded.wasm": { url: `${ORT}ort-wasm-simd-threaded.wasm`, sha256: "207d02be4591c156b0a98f024f3d58005b5b04c92274d759fb390338c63559ea", type: "application/wasm" },
   // The same runtime with the graphics card (WebGPU): about 30 times faster at this network. Only fetched
-  // where there is a graphics card to use (TIDAL started with --enable-unsafe-webgpu)
+  // where there is a graphics card to use (see THE GRAPHICS CARD)
   "ort.webgpu.min.mjs": { url: `${ORT}ort.webgpu.min.mjs`, sha256: "e1a0817ac08d5a6ade7f229754c2aecd444bff0bd22c259ca148a04b9f9e9f65", type: "text/javascript" },
   "ort-wasm-simd-threaded.jsep.mjs": { url: `${ORT}ort-wasm-simd-threaded.jsep.mjs`, sha256: "2fb14505d39926e4c544de8c57fe59a2f2bc74caba6f71890be9afecc5046758", type: "text/javascript" },
   "ort-wasm-simd-threaded.jsep.wasm": { url: `${ORT}ort-wasm-simd-threaded.jsep.wasm`, sha256: "185b0861a6cd6cbdfb057289338090436483cc59e10a7bc83bd167b15531a51b", type: "application/wasm" },
@@ -280,6 +283,65 @@ const openHost = (pageSource: string): Host => {
   return created;
 };
 
+// ------------------ THE GRAPHICS CARD ------------------
+// On the graphics card a voice is taken out many times faster than on the processor, and everything else on the
+// computer goes on as before. Chromium only lets a page use the card for this (WebGPU) when it is started with
+// --enable-unsafe-webgpu, and TIDAL isn't: a mashup had the whole processor to itself for minutes, with games
+// stuttering, on computers whose graphics chip would have done it in passing. The switch is read whenever the graphics
+// process starts, so it is set here, and that process started again: TIDAL's picture blinks, once, and the sound
+// (another process) doesn't notice. Done once while TIDAL is open, the first time it is needed, and only where the
+// "Use the graphics card" setting is on (see Settings.tsx).
+const CARD_SWITCH = "enable-unsafe-webgpu";
+const CARD = Symbol.for("visiuun.dj.card");
+/** `on`: pages may use the graphics card (if there is one that can). `switched`: that was done just now. `why`: why not */
+export type Card = { on: boolean; switched?: boolean; why?: string };
+const switchOn = async (): Promise<Card> => {
+  const { app, WebContentsView } = getElectron();
+  if (app.commandLine.hasSwitch(CARD_SWITCH)) return { on: true };
+  // (TIDAL draws on the processor: there is no card to use, or a driver Chromium doesn't trust)
+  const status = String(app.getGPUFeatureStatus?.()?.gpu_compositing ?? "");
+  if (!status.startsWith("enabled")) return { on: false, why: `TIDAL doesn't draw on the graphics card (${status || "unknown"})` };
+  app.commandLine.appendSwitch(CARD_SWITCH);
+  const view = new WebContentsView({ webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false } });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const done = () => {
+        clearTimeout(timer);
+        app.off("child-process-gone", gone);
+      };
+      const gone = (_: unknown, details: { type: string }) => {
+        if (details.type !== "GPU") return;
+        done();
+        resolve();
+      };
+      const timer = setTimeout(() => (done(), reject(new Error("the graphics process didn't start again"))), 4000);
+      app.on("child-process-gone", gone);
+      // (Chromium's own address for ending its graphics process; it starts a new one by itself)
+      view.webContents.loadURL("chrome://gpucrash").catch(() => {});
+    });
+    await new Promise((r) => setTimeout(r, 900));
+    return { on: true, switched: true };
+  } catch (err: any) {
+    app.commandLine.removeSwitch?.(CARD_SWITCH);
+    return { on: false, why: String(err?.message ?? err) };
+  } finally {
+    try {
+      if (!view.webContents.isDestroyed()) view.webContents.close();
+    } catch {}
+  }
+};
+/** Sees to it that pages may use the graphics card (see above) */
+export const stemsCard = async (): Promise<Card> => {
+  const app = getElectron()?.app;
+  if (!app) return { on: false, why: "not available in this version of TidaLuna" };
+  // (once, whatever came of it: kept where a reload of the plugin finds it)
+  const job: Promise<Card> = (app[CARD] ??= switchOn().catch((err) => ({ on: false, why: String(err?.message ?? err) })));
+  const r = await job;
+  const answer = { on: !!r.on, switched: !!r.switched, why: r.why };
+  if (r.switched) app[CARD] = Promise.resolve({ on: true });
+  return answer;
+};
+
 const withTimeout = <T>(promise: Promise<T>, ms: number, what: string) =>
   new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000}s`)), ms);
@@ -309,7 +371,7 @@ const inPage = async <T>(pageSource: string, code: string, what: string): Promis
 
 // ------------------ API (called from TIDAL's page) ------------------
 /** Gets the separator ready: its files downloaded (once) and the network loaded */
-export const stemsReady = (pageSource: string) => inPage<{ threads: number; ms: number; backend?: string }>(pageSource, "window.__stems.ready()", "Loading the vocal separator");
+export const stemsReady = (pageSource: string) => inPage<{ threads: number; ms: number; backend?: string; /** on the graphics card: how long one piece takes the network there (ms) */ run?: number }>(pageSource, "window.__stems.ready()", "Loading the vocal separator");
 
 /** Takes the voice out of the sound left under `job` (see blobRoute); the voice is left under `${job}.v` */
 export const stemsSeparate = (pageSource: string, job: string) =>

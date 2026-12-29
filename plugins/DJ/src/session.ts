@@ -2,10 +2,11 @@
 // something else, has every track loaded and analysed before it's needed, plans and schedules each
 // transition and talk break, and follows what you do with TIDAL's own controls.
 import type { Analysis } from "./audio/analysis";
+import { within } from "./audio/source";
 import { closeAnyMixer, Mixer, type Clip, type Deck, type Loaded, type MashFit, type MashSide } from "./audio/mixer";
 import { everyHeard, hasLead, heardIn, known, meet, sung, SUNG, wayRound, type Heard } from "./audio/meet";
 import { HOOK_BEATS, hookLines, planHook, planNow, planTransition, type MashWay, type Mixing, type Move, type Plan, type Recent, type Style } from "./audio/plan";
-import { BAL_LAP, BAL_PARTS_MARGIN, BAL_PIECE, BAL_VOICE_MARGIN, prepareParts, prepareSeparator, separate, separatorProgress, STEM_MARGIN, STEM_PIECE, takeApart } from "./audio/stems";
+import { BAL_LAP, BAL_PARTS_MARGIN, BAL_PIECE, BAL_VOICE_MARGIN, cardThere, prepareParts, prepareSeparator, separate, separatorProgress, STEM_MARGIN, STEM_PIECE, takeApart } from "./audio/stems";
 import {
   anchorFromSegment,
   anchorFromTrack,
@@ -82,6 +83,8 @@ export type Stage = {
    * puts the two tracks side by side well before that.)
    */
   planned?: { transition: CoverTransition; deck: StageDeck };
+  /** With no song in the mixer: the one that is being picked up, or that TIDAL is on (paused, or left to TIDAL's own player) */
+  idle?: { id: string; track?: Track; playing: boolean };
   mashUntil: number;
   mashing: boolean;
 };
@@ -364,6 +367,12 @@ export const mashGrid = (an: Analysis, from = 0): { period: number; bar0: number
   return { period: best.slope / 4, bar0: best.at, phrase: (((an.phrasePhase - best.m0) % 4) + 4) % 4, last: Math.min(an.lastSound, best.at + best.slope * (best.m1 - best.m0)), kick: false };
 };
 
+/** For a song that was asked for by name and holds no beat of its own (see mashGrid): the nearest thing to one, its tempo from its first beat on, or `beat` where it has no tempo either */
+const anyGrid = (an: Analysis, beat = 0.5): NonNullable<ReturnType<typeof mashGrid>> => {
+  const period = an.grid?.period ?? (an.bpm > 30 ? 60 / an.bpm : beat);
+  return { period, bar0: an.bars[0] ?? an.firstBeat ?? 0, phrase: an.phrasePhase || 0, last: an.lastSound, kick: false };
+};
+
 const tenths = (voice: number[]) => voice.map((v) => Math.min(9, Math.round(v * 10))).join("");
 // (The other song is left with its own ending to play, not joined so late that it is nearly over)
 // (...and with its beat read at double or half time where that is what brings it within reach of
@@ -400,10 +409,35 @@ const PIECE_SLACK = 1.1;
 const mashLead = (bar: number) => {
   const per = pieceSeconds * PIECE_SLACK;
   const span = STEM_PIECE / 44100;
-  const n = Math.ceil(((49 * bar + 1) * 44100) / STEM_PIECE) + 2;
   // (piece k of each song is needed (k - 1) pieces of time after the start, and is made after 2k pieces of work)
-  const behind = Math.max(2 * per, 2 * n * per - (n - 1) * span);
-  return 6 + 2 * per + behind + 2 * per;
+  const behind = (bars: number) => {
+    const n = Math.ceil(((bars * bar + 1) * 44100) / STEM_PIECE) + 1;
+    return Math.max(2 * per, 2 * n * per - (n - 1) * span);
+  };
+  // (Where the separator is slower than the music, the head start for all of a long mashup is two minutes of nothing
+  // happening. So there it is that of a build of sixteen bars; a longer one is made where this song's pieces, which are
+  // made from the moment a mashup is asked for, turn out to be there for it: see `affordable`)
+  return 6 + 2 * per + Math.min(behind(49), Math.max(20, behind(17))) + 2 * per;
+};
+/** Two voices are taken out slower than they are heard */
+const behindMusic = () => 2 * pieceSeconds * PIECE_SLACK > STEM_PIECE / 44100;
+/** Where a separator starts from: what its first piece took on the graphics card, or what one usually takes on a processor. Measured from then on */
+const paceFrom = (engine: { backend?: string; run?: number }) => {
+  if (piecesTimed > 4) return;
+  if (engine.backend === "webgpu") pieceSeconds = Math.max(0.6, (engine.run ?? 1000) / 1000 + 0.35);
+  // (this many pieces' worth of trust in that)
+  piecesTimed = 5;
+};
+/** There is a graphics card to take voices out on (asked now and then, answered here; see cardThere) */
+let cardKnown = false;
+let cardAskedAt = 0;
+/** ...and it is quick at it: a second or so a piece, so whatever else runs on the computer hardly notices */
+const quickCard = () => {
+  if (!cardKnown && Date.now() - cardAskedAt > 10_000) {
+    cardAskedAt = Date.now();
+    void cardThere().then((there) => (cardKnown = there));
+  }
+  return cardKnown && piecesTimed > 4 && pieceSeconds < 1.5;
 };
 const describeFit = (f: MashFit) =>
   f.ok
@@ -428,6 +462,16 @@ const context = (link: TidalLink, here?: Here): Context => ({
 const talksSets = () => settings.commentary === "full" || settings.commentary === "every";
 /** ...and every song on its own as well, like a radio presenter */
 const everySong = () => settings.commentary === "every";
+const LOUDNESS = { off: 0, less: 1, full: 2, every: 3 };
+/**
+ * Whether a line of this kind may be said, as the setting is now: asked when a line is made and again when its turn
+ * comes. With "less chatter" that is a hello and a goodbye and nothing else, whatever was asked for. (An answer to a
+ * request was said all the same, and so was every line made before the setting was turned down: "on less chatter it still chats")
+ */
+const maySay = (type: Moment["type"] | "mash") => {
+  const level = LOUDNESS[settings.commentary] ?? 2;
+  return type === "open" || type === "signoff" ? level >= 1 : type === "track" ? level >= 3 : level >= 2;
+};
 
 /** The line for a moment (a set's introduction gets what is known about its first song to talk about) */
 const lineOf = (m: Moment, link: TidalLink, here?: Here) => {
@@ -604,7 +648,7 @@ class Session {
               balance.drums = balance.bass = balance.other = 100;
               balanceWarmUntil = 0;
               warn(`The instrument sliders can't work on this computer: ${engine.unable}`);
-              notify("DJ: the drums, bass and other sliders need the graphics card, which TIDAL only hands out when it is started with --enable-unsafe-webgpu. Vocals and music still work");
+              notify("DJ: the drums, bass and other sliders need a graphics card they can use (and \"Use the graphics card for mashups\" on, in the settings). Vocals and music still work");
               this.applyBalance();
               continue;
             }
@@ -706,37 +750,40 @@ class Session {
     if (this.follow) {
       // Nothing to pick and nothing to say: the mixer is opened and waits for TIDAL to play something
       setStatus({ phase: "playing", mode: "follow", busy: undefined, note: undefined, caption: undefined, segment: FOLLOW_SEGMENT.title });
-      await this.shareDevice();
-      await this.mixer.open();
-      await this.syncOutput();
-      const v = this.link.volumeState();
-      await this.mixer.setVolume(v.percent, v.muted);
-      await initBrain();
+      await this.openMixer();
       if (this.stopped) return;
+      // (what the DJ remembers of you is read meanwhile, not waited for: mixing what TIDAL plays takes none of it)
+      void initBrain().catch((err) => warn("Couldn't read what the DJ knows of your listening", err));
       this.timer = setInterval(() => this.tick(), TICK_MS);
       log("Transitions only: mixing whatever TIDAL plays");
       return;
     }
     setStatus({ phase: "starting", mode: "dj", busy: "Getting ready", note: undefined, caption: undefined, segment: undefined });
-    await this.shareDevice();
-    await this.mixer.open();
-    await this.syncOutput();
-    const vol = this.link.volumeState();
-    await this.mixer.setVolume(vol.percent, vol.muted);
+    // What the DJ knows of your listening takes a while to read (a minute and more, the first time, on a slow connection:
+    // your library is gone through). The song that is playing needs none of it to be picked up, so it isn't waited for
+    // until there is music to pick. (It used to be, with "Getting ready" on the screen all that time.)
+    const brain = initBrain();
+    brain.catch(() => {});
+    await this.openMixer();
+    if (this.stopped) return;
+
+    // A song is playing: the DJ picks it up exactly where it is and carries on from there. (Where you have gone on to
+    // another one meanwhile, or it couldn't be had at once, that is tried, before the DJ puts on something of its own)
+    for (let n = 0; n < 3; n++) {
+      const playingId = this.link.playing ? this.link.currentTrackId() : undefined;
+      if (!playingId) {
+        if (!n) log("Nothing is playing: opening with a set of the DJ's own");
+        break;
+      }
+      if (await this.takeOver(playingId, brain)) return void (this.stopped || this.readyVoice());
+      if (this.stopped) return;
+      setStatus({ busy: "Getting ready" });
+    }
 
     const voice = await voiceState();
     const talkative = settings.commentary !== "off" && voice.usable;
-    if (talkative && !voice.fish && !voice.cloud && !voice.online && !voice.downloaded) notify("DJ: setting up the voice (one-time download, about 330 MB). The voice joins in a few minutes");
-    // (Started for a mashup: the voice's stock lines are made once that is under way, not while it is
-    // being put together, which the same processor has to do)
-    if (talkative && !this.forMashup) prepareStock();
-    await initBrain();
-    if (this.stopped) return;
-
-    // A song is playing: the DJ picks it up exactly where it is and carries on from there
-    const playingId = this.link.playing ? this.link.currentTrackId() : undefined;
-    if (!playingId) log("Nothing is playing: opening with a set of the DJ's own");
-    if (playingId && (await this.takeOver(playingId))) return;
+    this.readyVoice(voice);
+    await brain;
     if (this.stopped) return;
 
     // Nothing playing: open with a set of what you've been into lately
@@ -762,7 +809,7 @@ class Session {
     await this.run(async () => {
       if (said) {
         const t = await this.mixer.talk(said.clip, {});
-        this.say(said.text, t.voiceStart, t.voiceEnd);
+        this.say(said.text, t.voiceStart, t.voiceEnd, "open");
         this.awaiting = { voiceStart: t.voiceStart, voiceEnd: t.voiceEnd };
       } else this.awaiting = {};
     });
@@ -770,10 +817,32 @@ class Session {
     log(`Session started with "${segment.title}"${said ? `, opening line: "${said.text}"` : ""}`);
   }
 
+  /** The mixer, opened and set up as TIDAL's player is */
+  private async openMixer() {
+    // (TIDAL's device is asked for in shared mode: no answer is no reason to wait for good)
+    await within(this.shareDevice(), 6000, "TIDAL's player didn't say").catch((err) => warn("Couldn't share the device", err));
+    await within(this.mixer.open(), 30_000, "The mixer didn't open");
+    await this.syncOutput();
+    const v = this.link.volumeState();
+    await this.mixer.setVolume(v.percent, v.muted);
+  }
+  /** The lines the DJ says often are made ahead */
+  private readyVoice(known?: Awaited<ReturnType<typeof voiceState>>) {
+    if (settings.commentary === "off") return;
+    void (async () => {
+      const voice = known ?? (await voiceState());
+      if (!voice.usable || this.stopped) return;
+      if (!voice.fish && !voice.cloud && !voice.online && !voice.downloaded) notify("DJ: setting up the voice (one-time download, about 330 MB). The voice joins in a few minutes");
+      // (Started for a mashup: the voice's stock lines are made once that is under way, not while it is
+      // being put together, which the same processor has to do)
+      if (!this.forMashup) prepareStock();
+    })().catch((err) => warn("Couldn't get the voice ready", err));
+  }
+
   /** Picks up the song TIDAL is playing, at the position it's at. TIDAL's own sound stays on until the mixer has it */
-  private async takeOver(id: string) {
+  private async takeOver(id: string, brain?: Promise<unknown>) {
     // (with the song itself: the full screen shows its cover while it waits, see digging in stage.ts)
-    if (!this.follow) setStatus({ busy: "Picking up this song", busyTrack: id });
+    setStatus({ busy: this.follow ? "Getting this song ready" : "Picking up this song", busyTrack: id });
     try {
       await ensureTracks([id]);
       const track = trackInfo(id);
@@ -788,13 +857,17 @@ class Session {
       const engaged = await this.run(async () => {
         // Still the same song, still playing? (in another version, put on in its place by RealMAX, it still is: see versions.ts)
         if (!sameTrack(this.link.currentTrackId(), id) || !this.link.playing) {
-          log(this.follow ? "The song changed or was paused while it was loading" : "The song changed or was paused while the DJ was getting ready, starting fresh");
+          log(`The song changed or was paused while ${this.follow ? "it was loading" : "the DJ was getting ready"}`);
           await this.mixer.unload(id);
           return false;
         }
         const segment: Segment = this.follow ? FOLLOW_SEGMENT : { kind: "more", key: "now", title: "Now playing", tracks: [track], facts: {} };
         const item: Item = { track, segment, first: false, ready: loaded };
         const deck = this.mixer.createDeck(loaded);
+        // (the mixer may have been stopped with a pause, and the song put on since then by going to another one: it was
+        // picked up by a mixer that stood still, silent, until you pressed pause and play again)
+        this.pausedAt = 0;
+        if (!this.mixer.running) await this.mixer.resume();
         await this.mixer.startAlone(deck, Math.min(this.link.position() + 0.12, loaded.duration - 1), undefined, 0.1);
         this.link.takeOver(!this.follow);
         this.current = { item, deck };
@@ -815,16 +888,32 @@ class Session {
         if (left) log(`Transitions only: took ${left} track${left === 1 ? "" : "s"} the DJ had left in TIDAL's queue out of it, in front of yours`);
         return true;
       }
-      markSession();
-      markPlayed(id);
-      this.anchor = await anchorFromTrack(id);
-      setStatus({ phase: "playing", busy: undefined, segment: this.anchor.label ? `Staying with ${this.anchor.label}` : "Now playing" });
+      // (the song plays from the mixer now, and is shown: what the DJ goes on with is seen to behind that)
+      setStatus({ phase: "playing", busy: undefined, segment: "Now playing" });
+      this.fetching = true;
       this.timer ??= setInterval(() => this.tick(), TICK_MS);
+      try {
+        await brain;
+        if (this.stopped) return true;
+        markSession();
+        markPlayed(id);
+        this.anchor = await anchorFromTrack(id);
+      } finally {
+        // (nothing is picked before it is known what goes with this song)
+        this.fetching = false;
+      }
+      setStatus({ phase: "playing", busy: undefined, segment: this.anchor.label ? `Staying with ${this.anchor.label}` : "Now playing" });
       log(`Session started on the playing song: ${track.artists[0]?.name} - ${track.title}, staying with "${this.anchor.label || "this sound"}"`);
       setTimeout(() => this.prepareAlt(), 4000);
       return true;
     } catch (err) {
       warn("Couldn't pick up the playing song", err);
+      // (it plays from the mixer already: what went wrong is what comes after it, and that is tried again as it goes)
+      if (this.current?.item.track.id === id) {
+        setStatus({ phase: "playing", busy: undefined });
+        this.timer ??= setInterval(() => this.tick(), TICK_MS);
+        return true;
+      }
       return false;
     }
   }
@@ -837,6 +926,7 @@ class Session {
       if (!(await this.takeOver(id))) this.avoid.set(id, Date.now() + 5000);
     } finally {
       this.picking = false;
+      if (!this.stopped && status.busyTrack === id) setStatus({ busy: undefined });
     }
   }
 
@@ -924,7 +1014,7 @@ class Session {
       const item: Item = { track, segment, first: i === 0 };
       if (i === 0) {
         if (talk) item.talk = talk;
-        else if (!this.greeted && settings.commentary !== "off") {
+        else if (!this.greeted && talksSets()) {
           // The DJ's hello comes with the first set it brings in
           item.talk = makeTalk({ type: "open", segment, firstEver: sessionCount() <= 1, sameDay: false }, this.link, true, this.before);
         } else if (withTalk) item.talk = makeTalk({ type: "segment", segment, prev }, this.link, true, this.here());
@@ -1059,7 +1149,7 @@ class Session {
       alt.building = false;
       // (so the DJ button has the first one's best version at once: the rest are looked for if the set is ever played)
       if (playsBest(this.follow)) lookAhead(segment.tracks.slice(0, 1).map((t) => t.id));
-      if (settings.commentary !== "off") {
+      if (maySay("switch")) {
         const talk = makeTalk({ type: "switch", segment }, this.link, false);
         talk.wanted = () => !this.stopped && this.alt === alt;
         alt.talk = talk;
@@ -1070,7 +1160,26 @@ class Session {
   }
 
   // ------------------ SPEECH ------------------
-  private say(text: string, start: number, end: number) {
+  private sayingType: Parameters<typeof maySay>[0] = "segment";
+  private level = settings.commentary;
+  /** "Less chatter" (or none) was chosen: that holds from now, also for the line being said and for the ones already made */
+  private quieter() {
+    const was = this.level;
+    this.level = settings.commentary;
+    if (LOUDNESS[this.level] >= LOUDNESS[was]) return;
+    if (this.mixer.now < this.talkUntil && !maySay(this.sayingType)) {
+      clearTimeout(this.captionTimer);
+      this.talkUntil = 0;
+      setStatus({ talking: false, caption: undefined });
+      void this.mixer.stopVoice(0.25);
+    }
+    for (const item of this.items) if (item.talk && !maySay(item.talk.type)) item.talk = undefined;
+    if (this.alt?.talk && !maySay("switch")) this.alt.talk = undefined;
+    if (this.prep?.voice && !this.items[0]?.talk) this.prep.voice = false;
+    if (this.lateVoice && !this.lateVoice.item.talk) this.lateVoice = undefined;
+  }
+  private say(text: string, start: number, end: number, type: Parameters<typeof maySay>[0] = "segment") {
+    this.sayingType = type;
     this.talkUntil = end;
     this.saying = text;
     this.greeted = true;
@@ -1262,6 +1371,7 @@ class Session {
     const now = this.mixer.now;
     this.link.observe();
     await this.syncOutput();
+    this.quieter();
     this.autoMash(now);
     if (status.talking && now > this.talkUntil + 0.2) setStatus({ talking: false, caption: undefined });
 
@@ -1378,7 +1488,7 @@ class Session {
     this.prep = prep;
     // A new set is introduced by the DJ, over the transition into it (after the DJ button or a request
     // the DJ has already spoken)
-    prep.voice = !this.immediate && !!next.talk && settings.commentary !== "off" && (next.talk.after ? everySong() && next.talk.after === cur.item.track.id : next.first);
+    prep.voice = !this.immediate && !!next.talk && maySay(next.talk.type) && (next.talk.after ? everySong() && next.talk.after === cur.item.track.id : next.first);
     const a = cur.deck.analysis;
     const b = next.ready!.analysis;
     const keys = { keyA: keyOf(cur.item.track), keyB: keyOf(next.track) };
@@ -1416,8 +1526,9 @@ class Session {
     if (!this.follow && settings.mashupMode && this.autoMashFor !== cur.item.track.id) return;
     const key = `${cur.item.track.id}>${next.track.id}`;
     if (this.sungFor === key) return;
-    // (only on a graphics card: on the processor it takes all of it for a minute, for every song)
-    if (!(navigator as { gpu?: unknown }).gpu) return;
+    // (only on a graphics card: on the processor it takes all of it for a minute, for every song; and not behind a game
+    // on one that is slow at it)
+    if (!quickCard() && (document.hidden || !cardKnown)) return;
     const last = cur.deck.map[cur.deck.map.length - 1];
     if (!last || last.rate !== 1 || last.t > now) return;
     // (the rest of the song is what it costs: never more than its last third or so)
@@ -1445,6 +1556,7 @@ class Session {
     const still = () => !this.stopped && this.current === cur && this.prep === prep && !this.pending && !this.awaiting && !this.mashing && !this.mashNext && !this.immediate && this.items[0] === next;
     const here = () => cur.deck.positionAt(this.mixer.now);
     const started = await prepareSeparator();
+    paceFrom(started);
     if (started.backend !== "webgpu" || !still()) return;
     const sr = 44100;
     const tag = `v${Date.now().toString(36)}`;
@@ -1769,11 +1881,11 @@ class Session {
   /** The DJ introduces `item`'s set over the music at `at`. If the line is still being made, it's said as soon as it's ready, up to `until` */
   private async voiceOver(item: Item, at: number, until: number) {
     const talk = item.talk;
-    if (!talk || settings.commentary === "off") return;
+    if (!talk || !maySay(talk.type)) return;
     if (talk.ready) {
       try {
         const t = await this.mixer.aside(talk.ready, at);
-        this.say(talk.text, t.voiceStart, t.voiceEnd);
+        this.say(talk.text, t.voiceStart, t.voiceEnd, talk.type);
         log(`The DJ over the transition into "${item.segment.title}": "${talk.text}"`);
       } catch (err) {
         warn("Couldn't speak over the transition", err);
@@ -1938,8 +2050,8 @@ class Session {
     await this.mixer.stopVoice();
     this.ensureLoading(item);
     // Skipping into a new set still gets its introduction, when the line is ready
-    const clip = !quiet && (item.first || everySong()) && settings.commentary !== "off" ? item.talk?.ready : null;
-    if (clip) await this.talkBetween(clip, item.talk!.text);
+    const clip = !quiet && (item.first || everySong()) && item.talk && maySay(item.talk.type) ? item.talk.ready : null;
+    if (clip) await this.talkBetween(clip, item.talk!.text, item.talk!.type);
     else {
       clearTimeout(this.leaving);
       this.bed = undefined;
@@ -1956,14 +2068,14 @@ class Session {
    * the next song arrives, or after the line if that one is still loading. That one song only: anything
    * else that is on goes at once (see silence).
    */
-  private async talkBetween(clip: Clip, text: string) {
+  private async talkBetween(clip: Clip, text: string, type: Moment["type"]) {
     clearTimeout(this.leaving);
     const now = this.mixer.now;
     const old = this.current?.deck;
     const bed = old && !old.disposed && old.started && old.stopAt > now + 0.5 ? old : undefined;
     await this.silence(0.25, bed);
     const t = await this.mixer.talk(clip, bed ? { t0: await this.mixer.duckAll() } : {});
-    this.say(text, t.voiceStart, t.voiceEnd);
+    this.say(text, t.voiceStart, t.voiceEnd, type);
     this.awaiting = { voiceStart: t.voiceStart, voiceEnd: t.voiceEnd };
     this.bed = bed;
     if (bed) this.leaveAt(t.voiceEnd + 0.2, 1.5);
@@ -2052,12 +2164,14 @@ class Session {
   }
 
   private onPlaying(playing: boolean) {
-    if (this.opening || this.stopped) return;
+    if (this.stopped) return;
     if (playing) {
+      // (also with no song in the mixer yet: the one that comes next is started in it)
       this.pausedAt = 0;
       this.mixer.resume().catch(() => {});
       return;
     }
+    if (this.opening) return;
     // TIDAL briefly reports "not playing" around track changes: only a pause that lasts is a pause
     const at = (this.pausedAt = Date.now());
     setTimeout(() => {
@@ -2107,12 +2221,12 @@ class Session {
       const { text, clip } = said;
       return await this.run(async () => {
         const now = this.mixer.now;
-        if (now < this.talkUntil + 0.5) return undefined;
+        if (now < this.talkUntil + 0.5 || !maySay("mash")) return undefined;
         // (the music takes a second to make way before the first word)
         if (by !== undefined && now + clip.duration + 1.4 > by) return undefined;
         // (a line that has to be over by a given moment goes without the DJ's jingle before it)
         const t = await this.mixer.aside(clip, undefined, by === undefined);
-        this.say(text, t.voiceStart, t.voiceEnd);
+        this.say(text, t.voiceStart, t.voiceEnd, "mash");
         log(`The DJ, about the mashup: "${text}"`);
         return t.voiceEnd;
       });
@@ -2150,6 +2264,9 @@ class Session {
     if (!cur || this.autoMashFor === cur.item.track.id) return;
     if (this.mashing || this.mashNext || this.pending || this.awaiting || this.busyCutting() || now < this.mashUntil) return;
     if (!cur.deck.loaded.analysed || cur.deck.positionAt(now) < 12) return;
+    // (with TIDAL out of sight there may be a game in front of it, and a computer that has to work for a mashup has that
+    // stutter: not one nobody asked for, then. It gets its go once the window is back)
+    if (document.hidden && !quickCard()) return;
     // (a song that came in by a mashup plays at the other one's tempo for a while, and glides back to its own:
     // only then is it playing on its own, which a mashup of it needs)
     const last = cur.deck.map[cur.deck.map.length - 1];
@@ -2163,15 +2280,18 @@ class Session {
   private stemShop(tag: string, sets: string[]) {
     let jobs = 0;
     const make = async (s: Stems, i: number) => {
-      const began = Date.now();
+      const began = performance.now();
       const job = `${tag}j${jobs++}`;
       const start = s.base + i * STEM_PIECE;
       // (with what is around it, for the separator to hear: see STEM_MARGIN)
       const out = await this.mixer.stemOut(job, s.what, start - STEM_MARGIN, start + STEM_PIECE + STEM_MARGIN);
-      await separate(job);
+      const asked = performance.now();
+      const { ms } = await separate(job);
+      const back = performance.now();
       const made = await this.mixer.stemIn(job, s.name, s.what, out.from, { skip: start - out.from, keep: STEM_PIECE, index: i, band: s.band });
       s.level.set(i, made.level);
-      const took = (Date.now() - began) / 1000;
+      // (the work itself: a piece that had to wait for the ones asked for before it took no longer for that)
+      const took = (Math.min(ms, back - asked) + (asked - began) + (performance.now() - back)) / 1000;
       piecesTimed = Math.min(30, piecesTimed + 1);
       pieceSeconds += (took - pieceSeconds) / piecesTimed;
       s.voice.set(i, made.voice);
@@ -2216,8 +2336,11 @@ class Session {
       return job;
     };
     // The separator gets ready meanwhile (the first time, that is a download of about 40 MB)
-    const engine = prepareSeparator();
+    const engine = prepareSeparator().then((e) => (paceFrom(e), e));
     engine.catch(() => {});
+    // (once it is up, what a mashup takes is known: on the graphics card that is no time at all, and what is planned goes by it)
+    await Promise.race([engine.catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+    if (this.stopped) return void (this.mashing = false);
     // What the DJ says about it: that it is on it, that it is still on it (while nothing has been said
     // for a while and there is nothing to announce yet), what it found, and that it starts
     const chatty = talksSets();
@@ -2298,7 +2421,7 @@ class Session {
       const here = () => cur.deck.positionAt(this.mixer.now);
       // (where it was asked for: what a share code carries, so another DJ starts its own search from the same place)
       const askedAt = here();
-      const gridA = mashGrid(a, here());
+      const gridA = mashGrid(a, here()) ?? (query ? anyGrid(a) : undefined);
       if (!gridA) {
         log(`Mashup: ${track.title} doesn't hold a beat from here on`);
         return void setStatus({ note: "This one has no steady beat to build a mashup on" });
@@ -2348,7 +2471,8 @@ class Session {
       this.piecing = true;
       void (async () => {
         await engine;
-        for (let i = 0; ahead && i <= lastA && still(); ) {
+        // (two minutes of it at the most: more than any mashup is made of, and the song may be a long one)
+        for (let i = 0; ahead && i <= Math.min(lastA, 24) && still(); ) {
           if (waitedFor) await new Promise((r) => setTimeout(r, 40));
           else await pieceOf(A, i++);
         }
@@ -2363,7 +2487,7 @@ class Session {
       type Ears = Heard & { level: Map<number, number[]> };
       const ears = (): Ears => ({ base: 0, span: pieceS, pieces: new Map(), level: new Map() });
       let probes = 0;
-      const place = async (partner: Track, b: Analysis, gridB: NonNullable<ReturnType<typeof mashGrid>>, heard: Ears, from: () => number, rounds: number, seconds: number, most?: number) => {
+      const place = async (partner: Track, b: Analysis, gridB: NonNullable<ReturnType<typeof mashGrid>>, heard: Ears, from: () => number, rounds: number, seconds: number, most?: number, whole?: boolean) => {
         const probe = stems(`${tag}p${probes++}`, { id: partner.id }, 0, false);
         const by = Date.now() + seconds * 1000;
         let start = from();
@@ -2388,7 +2512,7 @@ class Session {
           }
         };
         const found = await meet({
-          match: () => ((start = from()), this.mixer.mashMatch(track.id, partner.id, { ...sideA(start), most }, { ...otherSide(b, gridB, beat), heard: everyHeard(heard) }, !!query)),
+          match: () => ((start = from()), this.mixer.mashMatch(track.id, partner.id, { ...sideA(start), most }, { ...otherSide(b, gridB, beat), heard: everyHeard(heard), whole }, !!query)),
           a: voiceOfA,
           b: heard,
           hearA: (i) => hear(A, i),
@@ -2457,7 +2581,7 @@ class Session {
           }
           if (!still()) return;
           const b = loaded.analysis;
-          const gridB = mashGrid(b);
+          const gridB = mashGrid(b) ?? (query ? anyGrid(b, beat) : undefined);
           if (!gridB) {
             log(`Mashup: ${c.title} has no steady beat`);
             why ??= "tempo";
@@ -2563,7 +2687,8 @@ class Session {
       // comes to anything, the search goes on down the list (it used to give up there, with most of the list
       // never tried), and only at the end of that is the best of them taken with whatever voice there is (`plain`).
       // (`most`: tried again with a shorter build, the voices for the longer one not being there in time)
-      const tries: { pick: Pick; plain: boolean; most?: number }[] = picks.map((pick) => ({ pick, plain: !!query }));
+      // (`whole`: the other song is moved into key as it is, not its singer alone: nobody sings, and the two bands play together)
+      const tries: { pick: Pick; plain: boolean; most?: number; whole?: boolean }[] = picks.map((pick) => ({ pick, plain: !!query }));
       const failed = new Set<Pick>();
       let fallback = picks[0] as Pick | undefined;
       let ended = !!query;
@@ -2580,7 +2705,10 @@ class Session {
           }
           if (n >= tries.length) break;
         }
-        const { pick, plain, most } = tries[n];
+        const { pick, plain, whole: asWhole } = tries[n];
+        // (a separator slower than the music has a head start for sixteen bars, see mashLead: nothing longer is planned with it,
+        // only to be found too long half a minute later)
+        const most = tries[n].most ?? (behindMusic() ? 16 : undefined);
         if (failed.has(pick)) continue;
         if (!still()) return movedOn();
         // (the search is over: what is left to come is what comes after it)
@@ -2595,12 +2723,12 @@ class Session {
         // whether it sings (some seven seconds), and the pieces of both that the build is made of (see
         // mashLead). On a processor that is most of a minute of work, and the build starts that much later.
         const lead = mashLead(bar);
-        const gridB = mashGrid(b);
+        const gridB = mashGrid(b) ?? (query ? anyGrid(b, beat) : undefined);
         if (!gridB) continue;
         // (a song you named is looked through for as long as it takes to find its singer, within reason)
-        const placed = await place(partner, b, gridB, pick.heard, () => here() + lead + pre, query ? 10 : 4, query ? 14 : 7, most);
+        const placed = await place(partner, b, gridB, pick.heard, () => here() + lead + pre, asWhole ? 1 : query ? 10 : 4, query ? 14 : 7, most, asWhole);
         if (!still()) return movedOn();
-        const fit = placed.fit.ok ? await this.mixer.mashMatch(track.id, partner.id, { ...sideA(placed.start), most }, { ...otherSide(b, gridB, beat), heard: everyHeard(pick.heard) }, !!query, true) : placed.fit;
+        const fit = placed.fit.ok ? await this.mixer.mashMatch(track.id, partner.id, { ...sideA(placed.start), most }, { ...otherSide(b, gridB, beat), heard: everyHeard(pick.heard), whole: asWhole }, !!query, true) : placed.fit;
         if (query && fit.ok) log(`Mashup: ${track.title} × ${partner.title}, where it would play: ${describeFit(fit)}: ${placed.sings ? "there is a singer there" : "nobody sings there"} (${placed.rounds} place${placed.rounds === 1 ? "" : "s"} looked at)`);
         if (!fit.ok) {
           why = fit.why;
@@ -2710,6 +2838,8 @@ class Session {
           log(`Mashup: not ${partner.title}: nobody sings where the two would meet${cents ? ", and the two bands aren't in one key as they are" : ""}`);
           why = "voice";
           leave();
+          // (a song you named is mashed up all the same: moved into key as a whole, then)
+          if (plain && cents && !asWhole) tries.splice(n + 1, 0, { pick, plain, most, whole: true });
           continue;
         }
 
@@ -2733,7 +2863,7 @@ class Session {
         const inTime = affordable(need, reach(aPos), build);
         if (inTime < build) {
           // (a shorter one then, next)
-          if (inTime >= 8) tries.splice(n + 1, 0, { pick, plain, most: inTime });
+          if (inTime >= 8 || (plain && build > 8)) tries.splice(n + 1, 0, { pick, plain, most: Math.max(8, inTime), whole: asWhole });
           log(`Mashup: the voices of ${track.title} × ${partner.title} can't be taken out in time for where it would land (${pieceSeconds.toFixed(1)}s a piece)`);
           leave();
           why = "ending";
@@ -3042,9 +3172,7 @@ class Session {
     this.cutting = Date.now();
     let clip: Clip | null = null;
     let text = "";
-    // (an answer to what you asked for is said unless the voice is off; a switch-up is the DJ's own doing,
-    // and is only talked about where it talks about its sets: not with "only a hello and a goodbye")
-    if ((stock === "request" ? settings.commentary !== "off" : talksSets()) && !(alreadyAnswered && !talk?.ready)) {
+    if (maySay(stock) && !(alreadyAnswered && !talk?.ready)) {
       // The line written for this set if it's ready, else a stock one, so there's never a wait
       clip = talk?.ready ?? null;
       text = talk?.text ?? "";
@@ -3084,7 +3212,7 @@ class Session {
       } else if (clip) {
         // Nothing playing to mix out of (a track was already on its way out): the voice over what is left
         // of it, then the new track
-        await this.talkBetween(clip, text);
+        await this.talkBetween(clip, text, stock);
       } else {
         await this.mixer.stopVoice(0.08);
         this.awaiting = {};
@@ -3136,7 +3264,7 @@ class Session {
       // The DJ's answer is made for this request (what TIDAL's AI came back with, and what plays first).
       // It takes a few seconds to generate; if the voice can't manage it in time the music just starts
       let talk: Talk | undefined;
-      if (settings.commentary !== "off" && (await voiceState()).usable) {
+      if (maySay("request") && (await voiceState()).usable) {
         setStatus({ busy: "Preparing what to say" });
         talk = makeTalk({ type: "request", segment: result }, this.link, true);
         await Promise.race([talk.clip, new Promise((r) => setTimeout(r, 25000))]);
@@ -3240,6 +3368,19 @@ class Session {
     };
   }
 
+  private askedFor?: string;
+  private idle(): Stage["idle"] {
+    if (this.current || this.pending) return undefined;
+    const id = status.busyTrack ?? (this.follow ? this.link.currentTrackId() : undefined);
+    if (!id) return undefined;
+    const track = trackInfo(id);
+    if (!track && this.askedFor !== id) {
+      this.askedFor = id;
+      void ensureTracks([id]).catch(() => {});
+    }
+    return { id, track, playing: this.link.playing };
+  }
+
   /** What is playing, coming in and coming up, as the full-screen view shows it (see stage.ts) */
   stage(): Stage {
     const now = this.mixer.now - this.mixer.latency;
@@ -3283,6 +3424,7 @@ class Session {
       incoming: deckOf(this.pending, this.pending?.swap),
       planned: this.plannedStage(now),
       upcoming: this.items.slice(0, 8).map((i) => ({ track: i.track, set: i.segment.title, first: i.first, ready: !!i.ready })),
+      idle: this.idle(),
       mashUntil: this.mashUntil,
       mashing: this.mashing,
     };

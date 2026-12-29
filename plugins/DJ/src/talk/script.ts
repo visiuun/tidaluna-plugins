@@ -661,6 +661,19 @@ const about = (s: Segment, ctx: Context, opening: boolean): string => {
             named && t === "hype" && `${who}? Say no more!`,
           ]);
         }
+        case "song":
+          return one([
+            "Coming right up.",
+            "That one? Gladly.",
+            "Good choice.",
+            "As you wish.",
+            "You asked for it, here it is.",
+            "One request, coming up.",
+            "I have just that one for you.",
+            t === "hype" && "Ooh, yes! Great pick!",
+            t === "hype" && "Say no more!",
+            t === "hype" && "Oh, I love that one!",
+          ]);
         case "radio":
           return one([
             "More like that one, coming up.",

@@ -31,8 +31,8 @@ const PAGE_URL = `https://${HOST}/`;
 const PARTITION = "visiuun-dj-mixer";
 
 // ------------------ AUDIO ------------------
-/** `cacheKey`: the track and quality, for the song cache (see SONG CACHE) */
-export type TrackSource = { urls: string[]; encryptionType?: string; keyId?: string; cacheKey?: string };
+/** `cacheKey`: the track and quality, for the song cache (see SONG CACHE); `within`: how long there is to fetch it (ms), see fetchFile */
+export type TrackSource = { urls: string[]; encryptionType?: string; keyId?: string; cacheKey?: string; within?: number };
 const sources = new Map<string, TrackSource>();
 
 // The key that unwraps each stream's own key (the same one TidaLuna's downloader uses)
@@ -130,7 +130,7 @@ export const clearSongCache = async () => {
 const download = async (src: TrackSource) => {
   if (!src.urls.length || !src.urls.every(isTidalAudio)) throw new Error("Not a TIDAL audio address");
   // One file: asked for in parts, which is much the quicker where TIDAL's server has yet to get the song itself (see download.ts)
-  if (src.urls.length === 1) return fetchFile(src.urls[0]);
+  if (src.urls.length === 1) return fetchFile(src.urls[0], src.within);
   const parts: Uint8Array[] = [];
   // DASH streams come as many small segments: a few at a time
   for (let i = 0; i < src.urls.length; i += 6) {
@@ -139,7 +139,8 @@ const download = async (src: TrackSource) => {
         // A dropped connection or a busy server is worth a second and third go; a refusal isn't
         for (let attempt = 0; ; attempt++) {
           try {
-            const res = await fetch(url);
+            // (a server that says nothing is not waited for without end)
+            const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
             if (res.ok) return new Uint8Array(await res.arrayBuffer());
             if (attempt >= 2 || (res.status < 500 && res.status !== 429)) throw new Error(`TIDAL's server said HTTP ${res.status}`);
           } catch (err: any) {
@@ -392,7 +393,17 @@ const keepAwake = (contents: any) => {
   try {
     if (contents.isDestroyed()) return;
     contents.setBackgroundThrottling(false);
-    os.setPriority(contents.getOSProcessId(), os.constants.priority.PRIORITY_ABOVE_NORMAL);
+    // (Normal, not above it: the sound itself is made by a thread the system puts first whatever this says, and what
+    // else the page does, taking songs in and measuring them, was put before the game being played in front of TIDAL)
+    os.setPriority(contents.getOSProcessId(), os.constants.priority.PRIORITY_NORMAL);
+  } catch {}
+};
+
+/** The page whose address starts with `address` gives way to everything else on the computer: a vocal separator on the processor uses all of it, and a game in front of TIDAL must not notice */
+export const stepBack = async (address: string) => {
+  try {
+    for (const contents of getElectron()?.webContents?.getAllWebContents?.() ?? [])
+      if (!contents.isDestroyed() && /^https:\/\/dj-[a-z]+\.invalid\//.test(address) && String(contents.getURL()).startsWith(address)) os.setPriority(contents.getOSProcessId(), os.constants.priority.PRIORITY_BELOW_NORMAL);
   } catch {}
 };
 

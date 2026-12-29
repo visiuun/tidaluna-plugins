@@ -24,6 +24,8 @@ export type PluginSettings = {
   discovery: number; // 0-100: how much of the music is new to you
   /** Mashup mode: the DJ makes one mashup after another (see autoMash in session.ts) */
   mashupMode: boolean;
+  /** The graphics card takes the voices out (switched on in TIDAL the first time it is needed: see THE GRAPHICS CARD in audio/stems.native.ts) */
+  graphicsCard: boolean;
   /** Songs left by their singer: their voice over the next song's build, or on its own up to the line it lands on (see sungOut in session.ts) */
   vocalMixes: boolean;
   /** How loud the DJ's voice is, percent of its usual level (the music follows TIDAL's volume) */
@@ -65,6 +67,7 @@ export const settings = await ReactiveStore.getPluginStorage<PluginSettings>("DJ
   voiceVolume: 100,
   mashupMode: false,
   vocalMixes: true,
+  graphicsCard: true,
   quality: "LOSSLESS",
   bestVersions: true,
   homeCard: true,

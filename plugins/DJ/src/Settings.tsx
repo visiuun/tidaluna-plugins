@@ -108,7 +108,7 @@ export const Settings = () => {
     settings[key] = val;
     setState({ ...settings });
   };
-  const toggle = (key: "homeCard" | "captions" | "allowExplicit" | "coverFx" | "transitionOnly" | "stageBackdrop" | "stageLyrics" | "stageCover3d" | "mashupMode" | "vocalMixes" | "bestVersions", title: string, desc: string) => (
+  const toggle = (key: "homeCard" | "captions" | "allowExplicit" | "coverFx" | "transitionOnly" | "stageBackdrop" | "stageLyrics" | "stageCover3d" | "mashupMode" | "vocalMixes" | "graphicsCard" | "bestVersions", title: string, desc: string) => (
     <LunaSwitchSetting
       title={title}
       desc={desc}
@@ -232,8 +232,9 @@ export const Settings = () => {
         "Each song the DJ picks is played in the best version TIDAL has of it (the same recording: the HiRes release of a CD-quality one, a better master of a single). With RealMAX on it is the version RealMAX would put on, keeping to its kept and never used versions; with transitions only, the DJ gets ready the version RealMAX puts on in TIDAL. The mix itself is made in the audio quality above",
       )}
 
-      {toggle("vocalMixes", "Vocal transitions", "Where a song is sung, its singer makes the transition, as DJs do it: a word caught on the beat, the singer alone, and then over the next song's build until its drop; or, where the two tempos or keys don't go together, alone up to the line the next song lands on. Takes a graphics card the vocal separator can use (TIDAL started with --enable-unsafe-webgpu); without one the other transitions are used. The last part of a song may make way for it")}
-      {toggle("mashupMode", "Mashup mode", "One mashup after another: each song that plays on its own gets a go at a mashup with one that fits it, and the DJ carries on as usual where none does")}
+      {toggle("vocalMixes", "Vocal transitions", "Where a song is sung, its singer makes the transition, as DJs do it: a word caught on the beat, the singer alone, and then over the next song's build until its drop; or, where the two tempos or keys don't go together, alone up to the line the next song lands on. Made on the graphics card only, once a mashup has had it switched on (see below); until then, and without one, the other transitions are used. The last part of a song may make way for it")}
+      {toggle("mashupMode", "Mashup mode", "One mashup after another: each song that plays on its own gets a go at a mashup with one that fits it, and the DJ carries on as usual where none does. On a computer that is slow at it, it waits while TIDAL's window is out of sight, so a game in front of it isn't disturbed")}
+      {toggle("graphicsCard", "Use the graphics card for mashups", "Voices are taken out of songs on the graphics card (a laptop's built-in one too), many times faster than on the processor and without slowing the rest of the computer down. TIDAL doesn't allow that by itself: the first mashup after TIDAL is opened switches it on, and TIDAL's picture blinks for a moment. Off: the processor does it")}
       {toggle("transitionOnly", "Transitions only", "No picks and no talking: whatever you play in TIDAL (an album, a playlist, your queue) is mixed together, track into track. Stays on across restarts; the DJ button still starts the full DJ on top of it")}
       {toggle("coverFx", "Cover art transitions", "The cover art turns into the next track's cover along with the mix")}
       {toggle("captions", "Captions", "Show what the DJ is saying above the DJ button")}

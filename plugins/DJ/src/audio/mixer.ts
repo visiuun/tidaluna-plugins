@@ -15,6 +15,9 @@ export type Loaded = { id: string; duration: number; analysis: Analysis; /** Fal
 /** A spoken line: 16-bit mono PCM (base64), levelled and trimmed */
 export type Clip = { key: string; pcm: string; rate: number; duration: number };
 
+/** How long a song that is waited for may take to arrive before a smaller file of it is asked for instead (ms) */
+const LOSSLESS_WAIT = 8000;
+
 type MapPoint = { t: number; pos: number; rate: number };
 
 /** One track's side of a mashup: its beat, a bar line, which of every four bars starts a phrase, and the stretch of it that may be used (seconds) */
@@ -29,6 +32,8 @@ export type MashSide = {
   sections?: Section[];
   /** Its grid is on its kick drum, to the millisecond */
   kick?: boolean;
+  /** The other song: moved into key as it is, not its singer alone */
+  whole?: boolean;
   /** The playing song: the name its voice is kept under as far as it has been taken out, and how far ahead the mashup may land (seconds) */
   stems?: string;
   horizon?: number;
@@ -323,13 +328,26 @@ export class Mixer {
   }
 
   // ------------------ TRACKS ------------------
-  /** Loads a track into the mixer: fetched, decoded and (the first time) analysed there */
+  /**
+   * Loads a track into the mixer: fetched, decoded and (the first time) analysed there. `playFirst`: it is waited for
+   * right now, so a lossless file that would take longer than LOSSLESS_WAIT to arrive is left for the one a third its size
+   */
   async load(id: string, quality: "LOSSLESS" | "HIGH", hintBpm: number | undefined, tidalNormalizes: boolean, playFirst = false): Promise<Loaded> {
+    if (!playFirst || quality !== "LOSSLESS") return this.loadAs(id, quality, hintBpm, tidalNormalizes, playFirst);
+    try {
+      return await this.loadAs(id, quality, hintBpm, tidalNormalizes, true, LOSSLESS_WAIT);
+    } catch (err) {
+      if (!/too slow a connection/.test(String((err as Error)?.message ?? err))) throw err;
+      log(`The lossless file of ${id} would take too long on this connection: playing it in High (320 kbps) instead`);
+      return this.loadAs(id, "HIGH", hintBpm, tidalNormalizes, true);
+    }
+  }
+  private async loadAs(id: string, quality: "LOSSLESS" | "HIGH", hintBpm: number | undefined, tidalNormalizes: boolean, playFirst: boolean, within?: number): Promise<Loaded> {
     const t0 = performance.now();
     const stream = await trackStream(id, quality);
     const tInfo = performance.now() - t0;
     const known = await cachedAnalysis(id);
-    const url = await mixerTrackUrl(`t${this.nextToken++}-${id}`, { urls: stream.urls, encryptionType: stream.encryptionType, keyId: stream.keyId, cacheKey: `${id}-${stream.quality}` });
+    const url = await mixerTrackUrl(`t${this.nextToken++}-${id}`, { urls: stream.urls, encryptionType: stream.encryptionType, keyId: stream.keyId, cacheKey: `${id}-${stream.quality}`, within });
     const r = await this.call<{ duration: number; analysis?: unknown; ms?: { fetch: number; decode: number; analyse: number } }>("load", { id, url, gain: normGain(stream, tidalNormalizes), hintBpm, analyse: !known && !playFirst });
     if (!known && playFirst) {
       // The track has to start now: a stand-in until the real analysis arrives a few seconds later

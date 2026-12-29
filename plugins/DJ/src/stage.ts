@@ -129,8 +129,10 @@ const css = `
   @keyframes ${R}-in { from { opacity: 0; } to { opacity: 1; } }
   .${R} * { box-sizing: border-box; }
   .${R} .bg, .${R}-under .bg { position: absolute; inset: -120px; }
-  .${R} .bg div, .${R}-under .bg div { position: absolute; inset: 0; background-size: cover; background-position: center; filter: blur(100px) saturate(1.4); opacity: 0; transition: opacity 2s ease; }
-  .${R} .bg div.on, .${R}-under .bg div.on { opacity: .7; }
+  /* (a small picture that is blurred as it is drawn, once, see blurInto. A blur in the style is worked out again for
+     every frame on which anything over it moves: the whole screen's worth, which is a lot for a laptop's graphics) */
+  .${R} .bg canvas, .${R}-under .bg canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 2s ease; }
+  .${R} .bg canvas.on, .${R}-under .bg canvas.on { opacity: .7; }
   .${R} .shade, .${R}-under .shade { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,.3) 0%, rgba(0,0,0,.5) 55%, rgba(0,0,0,.85) 100%); }
 
   /* THROUGH. What other plugins draw in TIDAL's own now-playing view (Radiant Lyrics: its backdrop, and the lyrics) is not
@@ -222,7 +224,7 @@ const css = `
   .${R} .btn.primary { background: #fff; color: #000; }
   .${R} .btn.primary:hover { background: var(--wave-color-solid-contrast-dark, #e4e4e7); }
   /* What Stop mashup asks: stay on the song that was playing, or go on with the other one */
-  .${R} .choice { position: absolute; top: calc(100% - 6px); z-index: 6; display: none; flex-direction: column; align-items: stretch; gap: 6px; padding: 10px; min-width: 220px; max-width: min(360px, 90vw); border-radius: 18px; background: rgba(24, 24, 27, .94); backdrop-filter: blur(24px); box-shadow: 0 16px 48px rgba(0, 0, 0, .5); }
+  .${R} .choice { position: absolute; top: calc(100% - 6px); z-index: 6; display: none; flex-direction: column; align-items: stretch; gap: 6px; padding: 10px; min-width: 220px; max-width: min(360px, 90vw); border-radius: 18px; background: rgba(24, 24, 27, .97); box-shadow: 0 16px 48px rgba(0, 0, 0, .5); }
   .${R} .choice.on { display: flex; }
   .${R} .choice small { color: ${T.secondary}; font-size: 12px; line-height: 16px; padding: 2px 8px 4px; }
   .${R} .choice .btn { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -238,13 +240,13 @@ const css = `
   .${R} .blank { position: absolute; inset: 0; display: grid; place-items: center; padding: 8cqw; text-align: center; overflow: hidden; border-radius: 4px; background: linear-gradient(145deg, #2c2c33, #18181b); color: ${T.secondary}; font-family: ${T.display}; font-weight: 700; font-size: clamp(8px, 9cqw, 52px); line-height: 1.1; overflow-wrap: anywhere; }
   .${R} .card .ph { position: relative; }
   .${R} .card .ph .blank { font-size: 0; }
-  .${R} .cv b { position: absolute; z-index: 2; left: 10px; bottom: 10px; font-size: 12px; line-height: 16px; font-weight: 600; padding: 4px 10px; border-radius: 1000px; background: rgba(0,0,0,.6); backdrop-filter: blur(12px); opacity: 0; transition: opacity .3s ease; }
+  .${R} .cv b { position: absolute; z-index: 2; left: 10px; bottom: 10px; font-size: 12px; line-height: 16px; font-weight: 600; padding: 4px 10px; border-radius: 1000px; background: rgba(0,0,0,.72); opacity: 0; transition: opacity .3s ease; }
   .${R} .cv.tagged b { opacity: 1; }
   /* where the two covers merge: the transition is drawn here, over them (see cover.ts) */
   .${R} .fx { position: absolute; left: 0; top: 0; z-index: 5; pointer-events: none; opacity: 0; transition: opacity .25s ease; }
   .${R} .fx.on { opacity: 1; }
   .${R} .fx > img { width: 100%; height: 100%; display: block; opacity: 0; }
-  .${R} .main.digging .cv { filter: brightness(.35) blur(2px); }
+  .${R} .main.digging .cv { filter: brightness(.35); }
   .${R} .main .cv { transition: filter .5s ease; }
   .${R} .dig { position: absolute; left: 0; top: 0; z-index: 6; pointer-events: none; opacity: 0; transition: opacity .4s ease; }
   .${R} .dig.on { opacity: 1; }
@@ -256,7 +258,7 @@ const css = `
 
   /* what the DJ worked out for the two, between the two decks */
   .${R} .match { position: absolute; left: 0; top: 0; display: flex; flex-direction: column; justify-content: center; gap: 10px; pointer-events: none; z-index: 4; }
-  .${R} .match .m { border-radius: 12px; background: ${T.material}; backdrop-filter: blur(20px); padding: 10px 12px; text-align: center; opacity: 0; transform: translateY(10px) scale(.96); transition: opacity .45s ease, transform .55s ${GLIDE}; }
+  .${R} .match .m { border-radius: 12px; background: rgba(37, 37, 37, .6); padding: 10px 12px; text-align: center; opacity: 0; transform: translateY(10px) scale(.96); transition: opacity .45s ease, transform .55s ${GLIDE}; }
   .${R} .match.on .m { opacity: 1; transform: none; }
   .${R} .match .m strong { display: flex; align-items: center; justify-content: center; gap: 8px; font-family: ${T.display}; font-size: 17px; line-height: 22px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .${R} .match .m strong i { font-style: normal; color: ${T.accent}; }
@@ -415,6 +417,9 @@ const poss = (name: string) => (/['’]$/.test(name) ? `${name}s` : /s$/i.test(n
 const artistsOf = (d: { track: { artists: { name: string }[] } }) => d.track.artists.map((a) => a.name).join(", ");
 const titleOf = (d: { track: { title: string; version?: string } }) => d.track.title + (d.track.version ? ` (${d.track.version})` : "");
 type MapPoint = StageDeck["map"][number];
+/** Whether a graphics card, by the name the browser has for it, is one built into the processor (or none at all) */
+export const isWeakCard = (name: string) =>
+  /swiftshader|basic render|llvmpipe|adreno|qualcomm|microsoft/i.test(name) || (/intel/i.test(name) && !/arc(\(tm\)|™)? ?(pro )?[ab]\d{2,3}\b/i.test(name)) || /radeon(\(tm\)|™)?( rx)?( vega)?( \d+)? graphics|radeon(\(tm\)|™)? \d{3}m\b|radeon(\(tm\)|™)? (rx )?vega (3|6|7|8|9|10|11)\b/i.test(name);
 /** Mixer time at which a track reaches `pos` (see Deck.timeAt) */
 const timeAt = (map: MapPoint[], pos: number) => {
   if (!map.length) return Infinity;
@@ -545,8 +550,8 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   // ------------------ DOM ------------------
   const root = el("div", R);
   const bg = el("div", "bg");
-  const bgA = el("div");
-  const bgB = el("div");
+  const bgA = el("canvas");
+  const bgB = el("canvas");
   bg.append(bgA, bgB);
   const frame = el("div", "frame");
 
@@ -711,6 +716,25 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   let paused = false;
   let shownBg: string | undefined;
   let bgFront = bgA;
+  /** Draws a cover small and blurred into the backdrop that is out of sight, and fades over to it (see .bg) */
+  const blurInto = (url: string, wanted: () => boolean) => {
+    const picture = new Image();
+    picture.onload = () => {
+      if (!wanted()) return;
+      const back = bgFront === bgA ? bgB : bgA;
+      const N = 192;
+      back.width = back.height = N;
+      const c = back.getContext("2d");
+      if (!c) return;
+      c.filter = `blur(${N / 20}px) saturate(1.4)`;
+      // (past its edges, so that nothing see-through is blurred in from there)
+      c.drawImage(picture, -N / 8, -N / 8, N * 1.25, N * 1.25);
+      back.classList.add("on");
+      bgFront.classList.remove("on");
+      bgFront = back;
+    };
+    picture.src = url;
+  };
   let lastBeat = -1;
   const covered = new Map<string, string | null>();
   const asked = new Map<string, ((url: string) => void)[]>();
@@ -1477,7 +1501,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     mark.innerHTML = b.symbol && document.getElementById(b.symbol) ? `<svg><use href="#${b.symbol}" width="100%" height="100%"></use></svg>` : b.svg;
     return mark;
   };
-  const fillTrack = (d: StageDeck) => (b: Ttl) => {
+  const fillTrack = (d: Pick<StageDeck, "id" | "track">) => (b: Ttl) => {
     setText(b.t, titleOf(d));
     setText(b.by, artistsOf(d));
     b.marks.replaceChildren();
@@ -1527,7 +1551,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(m[2]) - 1];
     return month ? `${m[3] ? `${Number(m[3])} ` : ""}${month} ${m[1]}` : m[1];
   };
-  const renderTitles = (sc: Scene, t: number) => {
+  const renderTitles = (sc: Scene, t: number, idle?: Stage["idle"]) => {
     const { tr, b, k } = sc;
     const mashing = tr?.kind === "mashup" && !!tr.songs && sc.phase === "merged";
     const lead = sc.lead;
@@ -1552,6 +1576,11 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
       setText(nowTtl.label, coming ?? (doing ? `${doing}…` : (note ?? "Now playing")));
       nowTtl.label.classList.toggle("accent", !!(coming ?? doing));
       replace(nowTtl, lead.id, fillTrack(lead));
+    } else if (idle?.track) {
+      // (the song being picked up: its name goes with its cover)
+      setText(nowTtl.label, "");
+      nowTtl.label.classList.remove("accent");
+      replace(nowTtl, idle.id, fillTrack({ id: idle.id, track: idle.track }));
     } else {
       setText(nowTtl.label, status.phase === "starting" ? "Getting ready" : "");
       nowTtl.label.classList.remove("accent");
@@ -1617,7 +1646,8 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   // over the cover. A record it has pulled out (a song it is trying for a mashup, the one it then puts it together
   // with) lands on top and stays there for as long as it is busy with it. Only while one cover is on the stage with
   // no mix on or coming up: two decks, and a mix being played out, are never covered.
-  type Dig = { text: string; hold?: string; pool: string[] };
+  type Dig = { text: string; hold?: string; pool: string[]; /** nothing is being done: no dots counting after it */ still?: boolean };
+  let digStill = false;
   let digTimer: ReturnType<typeof setInterval> | undefined;
   let digDots: ReturnType<typeof setInterval> | undefined;
   let digClear: ReturnType<typeof setTimeout> | undefined;
@@ -1700,9 +1730,10 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
       const dots = el("i", undefined, "");
       digText.replaceChildren(digLabel, dots);
       let n = 0;
-      digDots = setInterval(() => setText(dots, ".".repeat((n++ % 3) + 1)), 350);
+      digDots = setInterval(() => setText(dots, digStill ? "" : ".".repeat((n++ % 3) + 1)), 350);
     }
     if (!d) return;
+    digStill = !!d.still;
     setText(digLabel ?? null, d.text);
     if (stack.length < DEPTH) fillStack(d.pool);
     if (d.hold) {
@@ -1724,8 +1755,125 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
   const BAR_LEVELS = 64;
   const HALVES: Half[] = ["top", "low"];
   const barsOf: number[][] = Array.from({ length: 2 * (BAR_LEVELS + 1) }, () => []);
+  // STRIPS. And they aren't drawn every frame at all: some seven thousand rectangles a frame is what kept the graphics
+  // of a small computer busy (17 frames a second through a software driver, 94 without the waveform: 2026-12-29).
+  // How a lane looks goes by the song and by what is planned, not by what time it is, so it is drawn once, a good deal
+  // wider than the screen, and that picture is slid along. It is drawn again when it runs out, when the plan changes,
+  // and when a mix that is coming up has the view close in on it by more than STRETCH.
+  type Strip = { canvas: HTMLCanvasElement; key: string; /** the time at its left edge, its pixels a second, how wide it is */ from: number; pps: number; width: number; used: boolean };
+  const strips = new Map<string, Strip>();
+  const STRETCH = 0.03;
+  const COL = 2;
+  let waveIds = 0;
+  const waveId = new WeakMap<object, number>();
+  /** Draws a lane from `from` seconds on into a strip */
+  const paintStrip = (s: Strip, dpr: number, laneH: number, map: MapPoint[], d: StageDeck, color: RGB, heard: ((h: Half, tm: number) => number) | undefined) => {
+    const w = Math.ceil(s.width * dpr);
+    const h = Math.ceil(laneH * dpr);
+    if (s.canvas.width !== w || s.canvas.height !== h) {
+      s.canvas.width = w;
+      s.canvas.height = h;
+    }
+    const c = s.canvas.getContext("2d");
+    if (!c) return;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, s.width, laneH);
+    const mid = laneH / 2;
+    const half = laneH / 2 - 1;
+    const wave = waveOf(d.id);
+    for (const b of barsOf) b.length = 0;
+    for (let x = 0; x < s.width; x += COL) {
+      const tm = s.from + x / s.pps;
+      const p = posAt(map, tm);
+      if (p < 0 || p > d.duration) continue;
+      let pk = 0.5;
+      let rm = 0.4;
+      if (wave) {
+        const i = Math.floor(p * wave.rate);
+        const n = Math.max(1, Math.ceil((COL / s.pps) * wave.rate * rateAt(map, tm)));
+        pk = 0;
+        rm = 0;
+        for (let k = 0; k < n; k++) {
+          pk = Math.max(pk, wave.peak[i + k] ?? 0);
+          rm = Math.max(rm, wave.rms[i + k] ?? 0);
+        }
+        // (a little fuller than linear, so quiet passages still have a shape)
+        pk = Math.pow(pk / 255, 0.75);
+        rm = Math.pow(rm / 255, 0.75);
+      }
+      for (const h of HALVES) {
+        const on = heard ? heard(h, tm) : 1;
+        const strong = 0.3 + 0.7 * on;
+        // (a bar is put with the others of its strength: see BAR_LEVELS)
+        const level = Math.round((0.12 + 0.78 * on) * BAR_LEVELS);
+        const hp = pk * half * strong;
+        const hr = rm * half * strong;
+        if (hp > 0) barsOf[level].push(x, h === "top" ? mid - hp : mid, hp);
+        if (hr > 0) barsOf[BAR_LEVELS + 1 + level].push(x, h === "top" ? mid - hr : mid, hr);
+      }
+    }
+    // (the peaks first, the fuller middle of each bar over them)
+    for (let k = 0; k < barsOf.length; k++) {
+      const b = barsOf[k];
+      if (!b.length) continue;
+      const strong = k > BAR_LEVELS;
+      const a = ((strong ? k - BAR_LEVELS - 1 : k) / BAR_LEVELS) * (strong ? 1 : 0.45);
+      c.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${a.toFixed(3)})`;
+      // (each bar as a rectangle of its own, NOT all of them as one path: a path of a thousand rectangles is
+      // quick to write down and slow to draw. TIDAL's graphics process took 107 ms over each frame's, and the
+      // full screen ran at 10 frames a second: 1.21.1, measured in TIDAL on 2026-12-22. Rectangles of one colour
+      // in a row are drawn together by the browser itself.)
+      for (let i = 0; i < b.length; i += 3) c.fillRect(b[i], b[i + 1], COL - 0.6, b[i + 2]);
+    }
+  };
+  // (the marks' labels likewise: each drawn once, for as long as it is in use)
+  const pills = new Map<string, { canvas: HTMLCanvasElement; w: number }>();
+  const pillOf = (label: string, strong: boolean, dpr: number) => {
+    const key = `${dpr}|${strong ? 1 : 0}|${label}`;
+    let p = pills.get(key);
+    if (p) return p;
+    const canvas = document.createElement("canvas");
+    const c = canvas.getContext("2d")!;
+    const font = `500 12px ${T.text}`;
+    c.font = font;
+    // (a whole number of the screen's pixels)
+    const w = Math.ceil((c.measureText(label).width + 14) * dpr) / dpr;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(18 * dpr);
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.font = font;
+    c.fillStyle = strong ? "#fff" : "rgba(37,37,37,.85)";
+    c.beginPath();
+    c.roundRect(0, 0, w, 18, 9);
+    c.fill();
+    c.fillStyle = strong ? "#000" : "#e4e4e7";
+    c.textAlign = "center";
+    c.fillText(label, w / 2, 13);
+    if (pills.size > 40) pills.clear();
+    pills.set(key, (p = { canvas, w }));
+    return p;
+  };
+  /** The slanted lines over what is still to be decided, as a pattern: sixteen pixels of them, over and over */
+  let hatch: { dpr: number; pattern: CanvasPattern | null } | undefined;
+  const hatching = (dpr: number) => {
+    if (hatch?.dpr === dpr) return hatch.pattern;
+    const tile = document.createElement("canvas");
+    // (a whole number of pixels, or there is a seam)
+    const n = (tile.width = tile.height = Math.round(16 * dpr));
+    const c = tile.getContext("2d")!;
+    c.strokeStyle = "rgba(255,255,255,.08)";
+    c.lineWidth = 6 * dpr;
+    c.beginPath();
+    for (const x of [-n, 0, n]) {
+      c.moveTo(x - n, 2 * n);
+      c.lineTo(x + 2 * n, -n);
+    }
+    c.stroke();
+    hatch = { dpr, pattern: g.createPattern(tile, "repeat") };
+    return hatch.pattern;
+  };
   const draw = (sc: Scene, st: Stage | undefined, t: number) => {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const dpr = Math.min(weak || heavy ? 1.25 : 2, window.devicePixelRatio || 1);
     const W = (size.tlW ||= timeline.clientWidth);
     const H = (size.tlH ||= timeline.clientHeight);
     if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
@@ -1737,6 +1885,8 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     if (!st || H < 40) return;
     const tr = sc.tr;
     const pair = !!tr && !!sc.a && !!sc.b;
+    // (no song in the mixer: no line that says "Now" over nothing)
+    if (!pair && !sc.lead) return void (view = undefined);
     // what's shown: 40 s around now; for a mix that's coming, from now to just past its end
     const span = pair && tr!.end - t > 30 ? Math.min(90, tr!.end - t + 12) / 0.7 : 40;
     const playX = Math.round(W * 0.3);
@@ -1786,66 +1936,47 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
         grd.addColorStop(0, "rgba(255,255,255,.06)");
         grd.addColorStop(1, "rgba(51,255,238,.08)");
         g.fillStyle = grd;
-        g.beginPath();
-        g.roundRect(x0, lanesTop - 4, x1 - x0, laneH * 2 + gap + 8, 6);
-        g.fill();
+        g.fillRect(x0, lanesTop - 4, x1 - x0, laneH * 2 + gap + 8);
       }
     }
 
-    // each track's waveform, its top half and its bass half each lit for as long as they are heard
-    const col = 2;
+    // each track's waveform, its top half and its bass half each lit for as long as they are heard (see STRIPS)
+    const planKey = pair ? `${tr!.kind}|${tr!.start}|${tr!.swap}|${tr!.mid}|${tr!.end}|${tr!.beat}|${JSON.stringify(tr!.detail ?? 0)}|${arr ? `${arr.from}|${arr.end}|${JSON.stringify(arr.blocks)}` : ""}` : "";
+    for (const s of strips.values()) s.used = false;
+    let painted = false;
     for (const { d, color, side, y } of lanes) {
       const map = d.map?.length ? d.map : [{ t: (d.swap ?? t) - d.pos, pos: 0, rate: 1 }];
       const mid = y + laneH / 2;
       const half = laneH / 2 - 1;
       const wave = waveOf(d.id);
-      for (const b of barsOf) b.length = 0;
-      for (let x = 0; x < W; x += col) {
-        const tm = tOf(x);
-        const p = posAt(map, tm);
-        if (p < 0 || p > d.duration) continue;
-        let pk = 0.5;
-        let rm = 0.4;
-        if (wave) {
-          const i = Math.floor(p * wave.rate);
-          const n = Math.max(1, Math.ceil((col / pps) * wave.rate * rateAt(map, tm)));
-          pk = 0;
-          rm = 0;
-          for (let k = 0; k < n; k++) {
-            pk = Math.max(pk, wave.peak[i + k] ?? 0);
-            rm = Math.max(rm, wave.rms[i + k] ?? 0);
-          }
-          // (a little fuller than linear, so quiet passages still have a shape)
-          pk = Math.pow(pk / 255, 0.75);
-          rm = Math.pow(rm / 255, 0.75);
-        }
-        // (dimmed behind "Now"; while the waveform is dragged, behind where letting go would take it)
-        const past = tm < t - shift / pps ? 0.35 : 1;
-        for (const h of HALVES) {
-          const on = pair ? heardOf(tr!, side, h, tm, arr) : 1;
-          const s = 0.3 + 0.7 * on;
-          const dir = h === "top" ? -1 : 1;
-          // (a bar is put with the others of its strength: see BAR_LEVELS)
-          const level = Math.round(past * (0.12 + 0.78 * on) * BAR_LEVELS);
-          const hp = pk * half * s;
-          const hr = rm * half * s;
-          if (hp > 0) barsOf[level].push(x, dir < 0 ? mid - hp : mid, hp);
-          if (hr > 0) barsOf[BAR_LEVELS + 1 + level].push(x, dir < 0 ? mid - hr : mid, hr);
-        }
+      if (wave && !waveId.has(wave)) waveId.set(wave, ++waveIds);
+      const key = `${side}|${wave ? waveId.get(wave) : 0}|${d.duration}|${laneH.toFixed(1)}|${dpr}|${map.map((m) => `${(m.t - m.pos / m.rate).toFixed(2)},${m.t.toFixed(2)},${m.rate.toFixed(4)}`).join(";")}|${planKey}`;
+      let s = strips.get(d.id);
+      const left = tOf(0);
+      const right = tOf(W);
+      const covers = !!s && s.from <= left && s.from + s.width / s.pps >= right;
+      const stretch = s ? Math.abs(pps / s.pps - 1) : 1;
+      // (one a frame where the other can wait: two that only want to be sharper again take turns)
+      if (!s || s.key !== key || !covers || (stretch > STRETCH && (!painted || stretch > 3 * STRETCH))) {
+        s ??= { canvas: document.createElement("canvas"), key, from: 0, pps, width: 0, used: true };
+        s.key = key;
+        s.pps = pps;
+        s.width = Math.ceil(W * 1.4);
+        // (on the same bars as the strip before it, so that nothing jumps when one follows the other)
+        s.from = (Math.floor(((left - (W * 0.05) / pps) * pps) / COL) * COL) / pps;
+        paintStrip(s, dpr, laneH, map, d, color, pair ? (h, tm) => heardOf(tr!, side, h, tm, arr) : undefined);
+        strips.set(d.id, s);
+        painted = true;
       }
-      // (the peaks first, the fuller middle of each bar over them)
-      for (let k = 0; k < barsOf.length; k++) {
-        const b = barsOf[k];
-        if (!b.length) continue;
-        const strong = k > BAR_LEVELS;
-        const a = ((strong ? k - BAR_LEVELS - 1 : k) / BAR_LEVELS) * (strong ? 1 : 0.45);
-        g.fillStyle = `rgba(${color[0]},${color[1]},${color[2]},${a.toFixed(3)})`;
-        // (each bar as a rectangle of its own, NOT all of them as one path: a path of a thousand rectangles is
-        // quick to write down and slow to draw. TIDAL's graphics process took 107 ms over each frame's, and the
-        // full screen ran at 10 frames a second: 1.21.1, measured in TIDAL on 2026-12-22. Rectangles of one colour
-        // in a row are drawn together by the browser itself.)
-        for (let i = 0; i < b.length; i += 3) g.fillRect(b[i], b[i + 1], col - 0.6, b[i + 2]);
-      }
+      s.used = true;
+      // (dimmed behind "Now"; while the waveform is dragged, behind where letting go would take it)
+      const k = (s.pps * dpr) / pps;
+      const x0 = (left - s.from) * s.pps * dpr;
+      const h = Math.ceil(laneH * dpr);
+      g.globalAlpha = 0.35;
+      g.drawImage(s.canvas, x0, 0, playX * k, h, 0, y, playX, h / dpr);
+      g.globalAlpha = 1;
+      g.drawImage(s.canvas, x0 + playX * k, 0, (W - playX) * k, h, playX, y, W - playX, h / dpr);
       // what the halves are, at the start of the lane
       if (pair) {
         g.textAlign = "left";
@@ -1857,6 +1988,7 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
         g.font = `500 12px ${T.text}`;
       }
     }
+    for (const [id, s] of strips) if (!s.used) strips.delete(id);
 
     // beats: each track's ticked off beside its lane, where the two overlap; there they meet, one above the other
     if (pair && !mashing) {
@@ -1917,11 +2049,13 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
           g.lineWidth = 2;
           g.beginPath();
           let down = false;
-          samples[di].forEach((v, i) => {
+          const line = samples[di];
+          line.forEach((v, i) => {
             if (!Number.isFinite(v)) return void (down = false);
             const x = i * 6;
             if (!down) g.moveTo(x, yOf(v));
-            else g.lineTo(x, yOf(v));
+            // (a level stretch, which is nearly all of it, is one line and not a hundred)
+            else if (!(line[i + 1] === v && line[i - 1] === v)) g.lineTo(x, yOf(v));
             down = true;
           });
           g.stroke();
@@ -1984,19 +2118,13 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
           const x0 = Math.max(0, xOf(u0));
           const x1 = Math.min(W, xOf(arr.end));
           if (x1 > x0) {
-            g.save();
-            g.beginPath();
-            g.rect(x0, lanesTop, x1 - x0, laneH * 2 + gap);
-            g.clip();
-            g.strokeStyle = "rgba(255,255,255,.08)";
-            g.lineWidth = 6;
-            for (let x = x0 - (laneH * 2 + gap); x < x1; x += 16) {
-              g.beginPath();
-              g.moveTo(x, lanesTop + laneH * 2 + gap);
-              g.lineTo(x + laneH * 2 + gap, lanesTop);
-              g.stroke();
+            const pattern = hatching(dpr);
+            if (pattern) {
+              // (it moves with the stretch it lies on)
+              pattern.setTransform(new DOMMatrix([1 / dpr, 0, 0, 1 / dpr, xOf(u0) % 16, lanesTop]));
+              g.fillStyle = pattern;
+              g.fillRect(x0, lanesTop, x1 - x0, laneH * 2 + gap);
             }
-            g.restore();
             marks.push({ at: u0, label: "decided as it comes up" });
           }
         }
@@ -2043,17 +2171,12 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
         if (x < -40 || x > W + 40) continue;
         g.fillStyle = m.strong ? "rgba(255,255,255,.8)" : "rgba(255,255,255,.35)";
         g.fillRect(Math.round(x) - 0.5, tempoH + 4, 1, H - tempoH - 8);
-        const w = g.measureText(m.label).width + 14;
+        const pill = pillOf(m.label, !!m.strong, dpr);
+        const w = pill.w;
         row = x - w / 2 < lastRight + 6 ? 1 - row : 0;
         const ly = tempoH + 2 + row * 21;
         const lx = clamp(x - w / 2, 0, W - w);
-        g.fillStyle = m.strong ? "#fff" : "rgba(37,37,37,.85)";
-        g.beginPath();
-        g.roundRect(lx, ly, w, 18, 9);
-        g.fill();
-        g.fillStyle = m.strong ? "#000" : "#e4e4e7";
-        g.textAlign = "center";
-        g.fillText(m.label, lx + w / 2, ly + 13);
+        g.drawImage(pill.canvas, lx, ly, w, 18);
         if (row === 0) lastRight = lx + w;
       }
     }
@@ -2489,11 +2612,48 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     if (!tr || t > tr.end + 1) return undefined;
     return { ...tr, p: clamp((t - tr.start) / Math.max(0.1, tr.end - tr.start)) };
   };
+  // PACE. A laptop's own graphics, which the rest of the computer and any game share, is asked for sixty pictures a
+  // second whatever its screen could show, and a coarser waveform; and so is any that turns out not to keep up.
+  let weak = false;
+  let heavy = false;
+  let paceAsked = false;
+  const lookAtCard = () => {
+    if (paceAsked) return;
+    paceAsked = true;
+    try {
+      const gl = document.createElement("canvas").getContext("webgl");
+      const info = gl?.getExtension("WEBGL_debug_renderer_info");
+      const name = gl && info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : "";
+      weak = !gl || isWeakCard(name);
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch {}
+  };
+  let paceFrom = 0;
+  let paceFrames = 0;
+  /** How many frames came in the last three seconds: too few twice over, and the pace is taken down for good */
+  let slowSpells = 0;
+  const keepPace = (time: number) => {
+    paceFrames++;
+    if (!paceFrom || time - paceFrom > 4500) {
+      // (just opened, or out of sight in between)
+      paceFrom = time;
+      paceFrames = 0;
+    } else if (time - paceFrom >= 3000) {
+      const rate = (paceFrames * 1000) / (time - paceFrom);
+      slowSpells = rate < 45 ? slowSpells + 1 : 0;
+      if (slowSpells >= 2) heavy = true;
+      paceFrom = time;
+      paceFrames = 0;
+    }
+  };
   let lastFrame = 0;
   const tick = (time: number) => {
     raf = 0;
     if (!open) return;
     raf = requestAnimationFrame(tick);
+    // (every frame up to 90 a second, every other one above that)
+    if ((weak || heavy) && time - lastFrame < 10.5) return;
+    if (!heavy) keepPace(time);
     const dt = Math.min(0.1, lastFrame ? (time - lastFrame) / 1000 : 1);
     lastFrame = time;
     status = src.status();
@@ -2517,11 +2677,15 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     placeCovers(sc, t);
     renderMatch(sc);
     // Records flick past while the DJ looks for music, with one cover on the stage and no mix on or coming up
+    // (Transitions only has nothing to say while it plays, but with no song in the mixer it says what is being waited
+    // for, with the song's cover: the screen used to stay empty then)
+    const idle = sc.phase === "" ? st?.idle : undefined;
+    const waits = status.mode === "follow" && status.phase === "playing" && idle ? { text: idle.playing ? (status.busy ?? "Getting this song ready") : "Paused", hold: idle.id, pool: [], still: !idle.playing } : undefined;
     const busy = status.mode !== "follow" ? status.busy : undefined;
     const calm = sc.phase === "" || (sc.phase === "one" && !sc.tr);
     const pool = (st?.upcoming ?? []).map((u) => u.track.id);
-    digging(status.phase === "starting" ? { text: busy ?? "Getting ready", hold: status.busyTrack, pool } : busy && calm && (lookingForMusic(busy) || status.busyTrack) ? { text: busy, hold: status.busyTrack, pool } : undefined);
-    renderTitles(sc, t);
+    digging(waits ? waits : status.phase === "starting" ? { text: busy ?? "Getting ready", hold: status.busyTrack, pool } : busy && calm && (lookingForMusic(busy) || status.busyTrack) ? { text: busy, hold: status.busyTrack, pool } : undefined);
+    renderTitles(sc, t, idle);
     draw(sc, st, t);
     updateControls();
     renderQueue(st);
@@ -2532,14 +2696,10 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     showStop(armed, t);
 
     // background: the cover of what is playing (the incoming one once it has taken over)
-    const bgUrl = sc.lead ? covered.get(sc.lead.id) : undefined;
+    const bgUrl = sc.lead ? covered.get(sc.lead.id) : idle ? covered.get(idle.id) : undefined;
     if (bgUrl && bgUrl !== shownBg) {
       shownBg = bgUrl;
-      const back = bgFront === bgA ? bgB : bgA;
-      back.style.backgroundImage = `url("${bgUrl.replace(/"/g, "%22")}")`;
-      back.classList.add("on");
-      bgFront.classList.remove("on");
-      bgFront = back;
+      blurInto(bgUrl, () => shownBg === bgUrl);
     }
   };
 
@@ -2714,6 +2874,8 @@ export const mountStage = (unloads: Set<LunaUnload>, src: StageSource) => {
     open = true;
     // (TIDAL's page made light while it is under the full screen: see lighten.ts)
     lightenPage();
+    lookAtCard();
+    paceFrom = 0;
     root.classList.add("open");
     document.body.classList.add(`${R}-on`);
     lookedAt = 0;
