@@ -366,37 +366,48 @@ export const cloudSpeak = async (apiKey: string, text: string, voice: string, st
 
 // ------------------ FISH AUDIO VOICE (optional) ------------------
 // With your own Fish Audio key the lines are read by a Fish Audio voice: one of theirs or one cloned there, by its id.
-// On its free model (s3-pro-free: free, under fair-use limits Fish Audio doesn't give in numbers), and where that one is
-// refused, the same model paid for (s3-pro, $15 a million bytes of text, about 12 hours of speech). Not where the paid
-// one would be refused too: a key or voice that isn't right, a line it can't read, or too many asked for at once (that
-// limit is the whole team's). Refused once, the free one isn't asked again for half an hour, so a line isn't asked for
-// twice every time. Only the text of the line is sent. Raw 16-bit mono samples, at the rate lines are kept at
-const FISH_FREE = "s3-pro-free";
-const FISH_PAID = "s3-pro";
+// On its free model (s3-pro-free: free, under fair-use limits Fish Audio doesn't give in numbers), which gets five seconds
+// to hand over the line; where it takes longer or is refused, on the other free one (s2.1-pro-free), and where that one is
+// refused too, on the one paid for (s3-pro, $15 a million bytes of text, about 12 hours of speech). Not where another
+// model would be refused as well: a key or voice that isn't right, a line it can't read, or too many asked for at once
+// (that limit is the whole team's). A free one that was refused isn't asked again for half an hour, so a line isn't asked
+// for twice every time; one that was only slow is asked again for the next line. Only the text of the line is sent. Raw
+// 16-bit mono samples, at the rate lines are kept at. (A name Fish Audio doesn't know is billed as s3-pro: mind the spelling)
+const FISH_MODELS: Array<{ model: string; free: boolean; maxMs?: number }> = [
+  { model: "s3-pro-free", free: true, maxMs: 5000 },
+  { model: "s2.1-pro-free", free: true },
+  { model: "s3-pro", free: false },
+];
 const FISH_FREE_RETRY_MS = 30 * 60_000;
-let fishFreeRefusedUntil = 0;
-const fishAsk = (apiKey: string, text: string, voiceId: string, model: string) =>
+const fishRefusedUntil: Record<string, number> = {};
+const fishAsk = (apiKey: string, text: string, voiceId: string, model: string, signal?: AbortSignal) =>
   fetch("https://api.fish.audio/v1/tts", {
     method: "POST",
     headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", model },
     body: JSON.stringify({ text, ...(voiceId ? { reference_id: voiceId } : {}), format: "pcm", sample_rate: 24000, normalize: true, latency: "normal" }),
+    signal,
   });
 const fishFailed = async (res: Response, model: string) => new Error(`Fish Audio (${model}) failed (HTTP ${res.status}${res.headers.get("x-fish-error-code") ? `, ${res.headers.get("x-fish-error-code")}` : ""}): ${(await res.text().catch(() => "")).slice(0, 160)}`);
-/** The paid model wouldn't fare any better */
+/** Another model wouldn't fare any better */
 const notTheModel = (res: Response) => res.status === 400 || res.status === 401 || res.status === 422 || res.headers.get("x-fish-error-code") === "concurrency_exceeded" || res.headers.get("x-fish-error-code") === "api_key_spend_limit_exceeded";
 export const fishSpeak = async (apiKey: string, text: string, voiceId: string): Promise<{ rate: number; pcm: string; model: string }> => {
-  let model = Date.now() < fishFreeRefusedUntil ? FISH_PAID : FISH_FREE;
-  let res = await fishAsk(apiKey, text, voiceId, model);
-  if (!res.ok && model === FISH_FREE && !notTheModel(res)) {
-    const why = await fishFailed(res, model);
-    fishFreeRefusedUntil = Date.now() + FISH_FREE_RETRY_MS;
-    console.warn(`[DJ] ${why.message}: the paid model reads for the next half hour`);
-    model = FISH_PAID;
-    res = await fishAsk(apiKey, text, voiceId, model);
+  for (const { model, free, maxMs } of FISH_MODELS) {
+    if (Date.now() < (fishRefusedUntil[model] ?? 0)) continue;
+    // (runs until the whole line is here, not just the start of the answer)
+    const signal = maxMs ? AbortSignal.timeout(maxMs) : undefined;
+    try {
+      const res = await fishAsk(apiKey, text, voiceId, model, signal);
+      if (res.ok) return { rate: 24000, pcm: Buffer.from(await res.arrayBuffer()).toString("base64"), model };
+      const why = await fishFailed(res, model);
+      if (!free || notTheModel(res)) throw why;
+      fishRefusedUntil[model] = Date.now() + FISH_FREE_RETRY_MS;
+      console.warn(`[DJ] ${why.message}: the next model reads for half an hour`);
+    } catch (err) {
+      if (!signal?.aborted) throw err;
+      console.warn(`[DJ] Fish Audio (${model}) gave no audio in ${maxMs! / 1000} s: the next model reads this line`);
+    }
   }
-  if (!res.ok) throw await fishFailed(res, model);
-  if (model === FISH_FREE) fishFreeRefusedUntil = 0;
-  return { rate: 24000, pcm: Buffer.from(await res.arrayBuffer()).toString("base64"), model };
+  throw new Error("Fish Audio: no model read the line");
 };
 
 // ------------------ LUNA'S QUESTIONS ------------------

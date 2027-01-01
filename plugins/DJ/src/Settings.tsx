@@ -255,7 +255,7 @@ export const Settings = () => {
 
       <LunaSecureTextSetting
         title="Fish Audio key"
-        desc="Optional. A Fish Audio API key: the DJ's lines are read by the Fish Audio voice below, on its free model, or its paid one where the free one is refused. Only the text of each line is sent"
+        desc="Optional. A Fish Audio API key: the DJ's lines are read by the Fish Audio voice below, on its free models, or its paid one where those are refused. Only the text of each line is sent"
         sx={{ marginTop: 0.75, minWidth: 280 }}
         value={state.fishVoiceKey ?? ""}
         onChange={(e: any) => set("fishVoiceKey", String(e.target.value ?? ""))}
